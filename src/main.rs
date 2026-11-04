@@ -123,7 +123,8 @@ fn main() -> eframe::Result<()> {
             .with_icon(std::sync::Arc::new(app_icon()))
             .with_min_inner_size(egui::vec2(1024.0, 600.0)),
     );
-    let options = eframe::NativeOptions {
+    #[allow(unused_mut)] // mutated on Windows only
+    let mut options = eframe::NativeOptions {
         viewport,
         // wgpu, not glow: OpenGL 3.x is missing on bare VMs / RDP / driverless machines (a real
         // customer launch failure), while wgpu's DX12 path + WARP software fallback is part of
@@ -131,6 +132,19 @@ fn main() -> eframe::Result<()> {
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
+    // DX12 only on Windows. wgpu's default also initializes Vulkan, and merely enumerating Vulkan
+    // adapters loads the vendor's Vulkan driver — an old Intel one (igvk64.dll 27.20.100.9416)
+    // crashed with an access violation there, killing the app silently before any window existed.
+    // DX12 + WARP covers every Windows 10+ machine (bare VMs included, which have no Vulkan driver
+    // anyway). `WGPU_BACKEND=vulkan` still opts back in for diagnostics.
+    #[cfg(windows)]
+    {
+        use eframe::{egui_wgpu, wgpu};
+        let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+        setup.instance_descriptor.backends =
+            wgpu::Backends::from_env().unwrap_or(wgpu::Backends::DX12);
+        options.wgpu_options.wgpu_setup = setup.into();
+    }
     let run = move || {
         eframe::run_native(
             "JustQuery",
@@ -184,7 +198,7 @@ fn report_startup_failure(detail: &str) {
         }
     }
     body.push_str(
-        "\nThis is most often a graphics problem: JustQuery renders through DirectX 12 / Vulkan \
+        "\nThis is most often a graphics problem: JustQuery renders through DirectX 12 \
          (with a software fallback that ships with Windows 10 and later), so a failure here \
          usually means a very old or damaged Windows installation. Installing Windows updates \
          and the GPU vendor's driver usually fixes it.\n",

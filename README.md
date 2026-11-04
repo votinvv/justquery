@@ -32,7 +32,7 @@ If the app ever fails to launch, the reason is shown in a message box and append
 - **RAM:** the app idles at roughly **300 MB**; 4 GB of system memory is a comfortable minimum.
   Query results are held in memory, so very large result sets add to that.
 - **GPU: none required.** JustQuery renders through [wgpu](https://github.com/gfx-rs/wgpu)
-  (DirectX 12 / Vulkan) and falls back to WARP — the software rasterizer built into every
+  (DirectX 12) and falls back to WARP — the software rasterizer built into every
   Windows 10+ install — so it also runs on virtual machines, over remote desktop, and on systems
   without a dedicated GPU driver. Any GPU with a working driver simply makes rendering free.
 - **Disk:** ~50 MB.

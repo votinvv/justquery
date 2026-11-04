@@ -568,7 +568,7 @@ single exe.
 
 | Crate | Role |
 |-------|------|
-| `eframe`/`egui` (0.37, wgpu) | The window and the immediate-mode GUI; the wgpu backend (DX12/Vulkan, WARP fallback) |
+| `eframe`/`egui` (0.37, wgpu) | The window and the immediate-mode GUI; the wgpu backend (DX12 only on Windows, WARP fallback; Vulkan off by default — see `main`) |
 | `postgres` / `postgres-native-tls` / `native-tls` | The PostgreSQL client + TLS via SChannel |
 | `memmap2` / `encoding_rs` / `memchr` | The document model: mmap, encodings, fast byte search |
 | `serde` / `serde_json` | The connection store and `settings.json` |

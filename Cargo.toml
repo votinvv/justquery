@@ -13,7 +13,7 @@ keywords = ["postgresql", "database", "ide", "sql", "egui"]
 categories = ["database"]
 
 [dependencies]
-# wgpu backend (DirectX 12 / Vulkan on Windows, WARP software fallback) — replaced glow (OpenGL)
+# wgpu backend (DirectX 12 on Windows — Vulkan is disabled in main.rs; WARP software fallback) — replaced glow (OpenGL)
 # after a customer machine with no OpenGL-capable driver (bare VM) died silently on launch:
 # DX12 + WARP exist on every Windows 10+ install, OpenGL 3.x does not.
 eframe = { version = "0.37", default-features = false, features = ["wgpu", "default_fonts"] }
