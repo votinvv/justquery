@@ -164,7 +164,7 @@ fn decrypt_pass(v: &str) -> String {
 }
 
 /// Parse one `.conn` file body into a `Connection` (the name comes from the file stem, not the
-/// body). The inverse of [`conn_to_text`]; used by the legacy-store [`migrate_legacy`] (kept in
+/// body). Used by the legacy-store [`migrate_legacy`] (kept in
 /// step with Export, which still writes this format). `created` is taken from the body if
 /// present (0 otherwise — the caller backfills).
 pub(crate) fn parse_conn(text: &str, name: String) -> Connection {
@@ -194,20 +194,6 @@ pub(crate) fn parse_conn(text: &str, name: String) -> Connection {
         }
     }
     c
-}
-
-/// Serialize a `Connection` to the `.conn` file body (`key=value` lines; password DPAPI-encrypted
-/// hex) — the Export format. The inverse of [`parse_conn`]. A password DPAPI can't encrypt is
-/// left out (Export strips it anyway).
-pub(crate) fn conn_to_text(c: &Connection) -> String {
-    let pass = encrypt_pass(&c.password).unwrap_or_default();
-    let schemas = schema_list_text(&c.meta_schemas);
-    format!(
-        "host={}\nport={}\ndatabase={}\nuser={}\npassword={}\ncreated={}\n\
-         meta_enabled={}\nmeta_interval={}\nmeta_budget_objects={}\nmeta_idle={}\nmeta_schemas={}\n",
-        c.host, c.port, c.db, c.user, pass, c.created,
-        c.meta_enabled, c.meta_interval, c.meta_budget, c.meta_idle, schemas
-    )
 }
 
 /// One entry of the connection store (`connections.json`). A mirror of [`Connection`] whose field
@@ -754,28 +740,36 @@ pub(crate) enum ExecMsg {
 pub(crate) enum FetchCmd {
     /// Pull up to `n` more rows (one screenful) and pause.
     More(usize),
-    /// Pull rows until the end OR until ~100 MB of raw data has been appended this call, then pause
-    /// (the UI then warns before going further).
-    All,
+    /// Pull rows until the end OR until `budget` raw bytes (the fetch-warning setting) have been
+    /// appended this call, then pause (the UI then warns before going further).
+    All { budget: usize },
     /// Pull rows to the very end with NO byte budget — the user confirmed the 100 MB warning.
     /// A Stop (lightning) still pauses it.
     Rest,
-    /// Close the stream (new run / refresh / tab close / idle timeout): the worker drops the reader
-    /// and hands the connection back via `Done`.
+    /// Close the stream but KEEP the session usable (new run / refresh / panel close / idle
+    /// timeout): the worker cancels + drains the COPY (`end_copy_early`) and hands the connection
+    /// back via `Done`.
     Close,
+    /// The tab is gone: end the stream AND the session at once — no cancel, no drain. The worker
+    /// terminates its own backend (`Kill::terminate`) and drops the client: with no next query
+    /// on this session there is nothing for the cancel ladder to protect, and a backend parked in
+    /// `ClientWrite` ends no other way (see `Kill`).
+    Abandon,
 }
 
 /// Per-row cap when streaming a `LazyRows` batch to the UI (keeps repaints smooth on a big fetch).
 const LAZY_BATCH: usize = 256;
-/// Raw-data budget for one "fetch to end" call: it pulls at most this many SOURCE bytes (the COPY
-/// text as it comes off the wire), then pauses and the UI warns that fetching further may exhaust
-/// memory (Continue → [`FetchCmd::Rest`], to the very end / Cancel → stay paused, buttons armed).
-const LAZY_BYTE_BUDGET: usize = 100 * 1024 * 1024;
 /// Grace after a stream that finished BY ITSELF while our CancelRequest was still in flight: the
 /// stray signal gets this long to reach the now-idle backend and be discarded (PG drops cancels
 /// arriving between queries) before anything else runs on this session. A cancel consumed by the
 /// stream itself (57014) needs no grace.
 const CANCEL_GRACE_MS: u64 = 1000;
+/// How long `end_copy_early` keeps draining an abandoned stream before giving the session up. Once
+/// the drain unblocks the backend our CancelRequest lands within milliseconds; a drain still
+/// running after this long means the cancel was lost (a pooler, a dropped packet) or the backend
+/// is not interruptible — and the tail may be billions of rows. Killing the session is cheaper
+/// than reading them (`Kill::terminate`, then the client drops): the tab's next run reconnects.
+const DRAIN_MAX_MS: u64 = 3000;
 
 /// The first alphanumeric word of `s` (the leading SQL keyword), or `""` if it starts oddly.
 /// Used by [`copy_eligible`] (the lazy-stream gate).
@@ -1126,9 +1120,16 @@ fn lazy_copy_stream(
     st: &Stmt,
     stop: &Arc<AtomicBool>,
     first_page: usize,
+    params: &ConnParams,
+    pid: i32,
 ) -> Handled {
     let tx = st.tx;
     let token = client.cancel_token(); // before begin_copy: `buf` borrows the client below
+    let kill = Kill {
+        params,
+        pid,
+        token: &token,
+    };
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<FetchCmd>();
     // columns + COPY reader up front (no rows fetched)
     let (cols, mut buf) = match begin_copy(client, st.sql, None) {
@@ -1157,9 +1158,10 @@ fn lazy_copy_stream(
         .is_err()
     {
         // UI gone (tab closed mid-run) — close the stream before returning the client
-        return match end_copy_early(&mut buf, &token) {
-            EarlyEnd::Dead => Handled::Fatal,
-            _ => Handled::Yes,
+        return if end_copy_early(&mut buf, &kill).session_lost() {
+            Handled::Fatal
+        } else {
+            Handled::Yes
         };
     }
     if !first_rows.is_empty()
@@ -1170,12 +1172,13 @@ fn lazy_copy_stream(
             })
             .is_err()
     {
-        return match end_copy_early(&mut buf, &token) {
-            EarlyEnd::Dead => Handled::Fatal,
-            _ => Handled::Yes,
+        return if end_copy_early(&mut buf, &kill).session_lost() {
+            Handled::Fatal
+        } else {
+            Handled::Yes
         };
     }
-    let fatal = serve_lazy(&mut buf, ncols, 0, end, tx, &cmd_rx, stop, &token);
+    let fatal = serve_lazy(&mut buf, ncols, 0, end, tx, &cmd_rx, stop, &kill);
     if fatal {
         Handled::Fatal
     } else {
@@ -1198,7 +1201,7 @@ fn serve_lazy<R: BufRead>(
     tx: &Sender<ExecMsg>,
     cmd_rx: &Receiver<FetchCmd>,
     stop: &Arc<AtomicBool>,
-    token: &postgres::CancelToken,
+    kill: &Kill,
 ) -> bool {
     loop {
         let budget_hit = match end {
@@ -1220,7 +1223,7 @@ fn serve_lazy<R: BufRead>(
         };
         if tx.send(ExecMsg::LazyMore { stream, budget_hit }).is_err() {
             // UI gone — close the abandoned stream before returning the client
-            return matches!(end_copy_early(buf, token), EarlyEnd::Dead);
+            return end_copy_early(buf, kill).session_lost();
         }
         match cmd_rx.recv() {
             // More / All / Rest all clear a prior lightning pause — otherwise a fetch after a
@@ -1229,9 +1232,9 @@ fn serve_lazy<R: BufRead>(
                 stop.store(false, Ordering::Relaxed);
                 end = pump(buf, ncols, stream, n.max(1), usize::MAX, tx, stop);
             }
-            Ok(FetchCmd::All) => {
+            Ok(FetchCmd::All { budget }) => {
                 stop.store(false, Ordering::Relaxed);
-                end = pump(buf, ncols, stream, usize::MAX, LAZY_BYTE_BUDGET, tx, stop);
+                end = pump(buf, ncols, stream, usize::MAX, budget, tx, stop);
             }
             // the user confirmed the 100 MB warning → to the very end, no budget (Stop still pauses)
             Ok(FetchCmd::Rest) => {
@@ -1244,7 +1247,13 @@ fn serve_lazy<R: BufRead>(
             // no longer fires one here): 57014 proves the cancel was consumed by THIS stream; a
             // natural EOF applies the grace so a stray signal can't hit the session's next query.
             Ok(FetchCmd::Close) | Err(_) => {
-                return matches!(end_copy_early(buf, token), EarlyEnd::Dead);
+                return end_copy_early(buf, kill).session_lost();
+            }
+            // the tab (and so the session) is gone: end the backend now and report the session
+            // dead, so the caller drops the client (which would otherwise read the tail first)
+            Ok(FetchCmd::Abandon) => {
+                kill.terminate();
+                return true;
             }
         }
     }
@@ -1292,11 +1301,59 @@ fn is_cancel_err(e: &std::io::Error) -> bool {
     text.contains("57014") || text.contains("canceling statement")
 }
 
+/// A worker's grip on its OWN backend while a COPY stream is open: the cancel token, the
+/// backend pid and the params to open a helper session with. The ladder's two rungs:
+///   * `cancel` — a CancelRequest, out of band, cheap; the stream then ends with 57014 once the
+///     backend gets to check for interrupts (it has to be READ for that: a backend blocked
+///     writing to a client that stopped reading never does);
+///   * `terminate` — `pg_terminate_backend` from a short-lived helper session: ends the backend
+///     at once, wherever it is. The ONLY way to end a parked stream without reading it: the
+///     sync client's drop closes gracefully, which waits for the connection to deliver every
+///     in-flight response — the whole COPY tail — first (measured: a dropped client kept a 1 GB
+///     stream's backend busy for the full transfer). Terminating one's own backend needs no
+///     extra privilege; through a pooler it hits the real server backend (the pid came from
+///     `pg_backend_pid()` on this very session). Falls back to the cancel when the helper
+///     can't connect.
+struct Kill<'a> {
+    params: &'a ConnParams,
+    pid: i32, // 0 = the probe failed → no terminate, cancel only
+    token: &'a postgres::CancelToken,
+}
+
+impl Kill<'_> {
+    /// Fire a CancelRequest off-thread (its TCP connect must not stall the caller).
+    fn cancel(&self) {
+        spawn_cancel(self.token.clone());
+    }
+
+    /// End the backend now (see the type docs); best effort, the cancel is the fallback.
+    fn terminate(&self) {
+        if self.pid > 0
+            && let Ok(mut helper) = connect_session(self.params)
+            && helper
+                .query_one("SELECT pg_terminate_backend($1)", &[&self.pid])
+                .map(|r| r.get::<_, bool>(0))
+                .unwrap_or(false)
+        {
+            return;
+        }
+        self.cancel();
+    }
+}
+
 /// How an early-closed COPY stream ended.
 enum EarlyEnd {
     Cancelled, // our CancelRequest landed inside the stream (57014) — consumed, nothing strays
     Eof,       // the stream finished by itself — a stray cancel MAY be in flight (grace applied)
     Dead,      // the connection broke / was terminated — the session is unusable
+    GaveUp,    // the drain outlived DRAIN_MAX_MS (cancel lost) — the session is to be DROPPED
+}
+
+impl EarlyEnd {
+    /// The session can't be reused after this end: the caller drops the client.
+    fn session_lost(&self) -> bool {
+        matches!(self, EarlyEnd::Dead | EarlyEnd::GaveUp)
+    }
 }
 
 /// Close an abandoned parked COPY stream (the last statement's incremental-fetch source, when a new run /
@@ -1305,18 +1362,24 @@ enum EarlyEnd {
 ///   * `Cancelled` (57014) — the cancel was provably consumed by THIS stream: clean, no grace;
 ///   * `Eof` — the stream outran the cancel: sleep [`CANCEL_GRACE_MS`] so the stray signal lands
 ///     on the idle backend and is discarded, instead of hitting the session's NEXT statement;
-///   * `Dead` — the read failed for any other reason: the session is unusable, drop the client.
+///   * `Dead` — the read failed for any other reason: the session is unusable, drop the client;
+///   * `GaveUp` — the drain ran past [`DRAIN_MAX_MS`]: the cancel never landed (or the backend
+///     can't be interrupted), and the tail may be endless. The caller drops the client — closing
+///     the socket ends the backend at once, wherever it is parked — and the tab reconnects on its
+///     next run. Bounded, so a lost cancel can never turn into reading a billion-row tail.
 ///
-/// A LOST cancel simply means the drain transfers the tail in full — slower, still correct. A
-/// query that ignores cancellation outright is the user-driven Force-stop's territory (the UI
+/// A query that ignores cancellation outright is the user-driven Force-stop's territory (the UI
 /// escalates to `pg_terminate_backend` there), not this background path's.
-fn end_copy_early<R: BufRead>(buf: &mut R, token: &postgres::CancelToken) -> EarlyEnd {
-    spawn_cancel(token.clone()); // off-thread: its TCP connect must not stall the drain
+fn end_copy_early<R: BufRead>(buf: &mut R, kill: &Kill) -> EarlyEnd {
+    kill.cancel();
+    let started = std::time::Instant::now();
+    let budget = Duration::from_millis(DRAIN_MAX_MS);
     let mut sink = String::new();
     let end = loop {
         sink.clear();
         match buf.read_line(&mut sink) {
             Ok(0) => break EarlyEnd::Eof,
+            Ok(_) if started.elapsed() > budget => break EarlyEnd::GaveUp,
             Ok(_) => continue,
             Err(e) => {
                 break if is_cancel_err(&e) {
@@ -1327,8 +1390,12 @@ fn end_copy_early<R: BufRead>(buf: &mut R, token: &postgres::CancelToken) -> Ear
             }
         }
     };
-    if matches!(end, EarlyEnd::Eof) {
-        std::thread::sleep(Duration::from_millis(CANCEL_GRACE_MS));
+    match end {
+        EarlyEnd::Eof => std::thread::sleep(Duration::from_millis(CANCEL_GRACE_MS)),
+        // the caller drops the client next — the backend must be gone BEFORE that, or the
+        // graceful close reads the tail after all
+        EarlyEnd::GaveUp => kill.terminate(),
+        EarlyEnd::Cancelled | EarlyEnd::Dead => {}
     }
     end
 }
@@ -1484,10 +1551,15 @@ pub(crate) fn run_statements_worker(
         .map(|r| r.get(0))
         .unwrap_or(0);
     // hand back a cancel token now that we have a live client (enables Stop / idle-timeout cancel)
-    let _ = tx.send(ExecMsg::Ready {
-        cancel: client.cancel_token(),
-        pid,
-    });
+    if tx
+        .send(ExecMsg::Ready {
+            cancel: client.cancel_token(),
+            pid,
+        })
+        .is_err()
+    {
+        return; // the tab is gone (closed / reset while connecting): nothing to run for
+    }
     // the run's lightning-pause flag + the lazy stream's command channel (created here; the UI
     // learns both from `LazyBegin` and drives the stream through them)
     let stop = Arc::new(AtomicBool::new(false));
@@ -1509,7 +1581,7 @@ pub(crate) fn run_statements_worker(
         let flow = if !copy_eligible(&sql) {
             Handled::Fallback
         } else if single {
-            lazy_copy_stream(&mut client, &st, &stop, first_page)
+            lazy_copy_stream(&mut client, &st, &stop, first_page, &params, pid)
         } else {
             copy_head(&mut client, &st, &stop, first_page)
         };
@@ -1585,10 +1657,15 @@ fn multisession_statement(
         .map(|r| r.get(0))
         .unwrap_or(0);
     // Stop targets whatever statement is executing NOW: every fresh session re-arms the token
-    let _ = tx.send(ExecMsg::Ready {
-        cancel: client.cancel_token(),
-        pid,
-    });
+    if tx
+        .send(ExecMsg::Ready {
+            cancel: client.cancel_token(),
+            pid,
+        })
+        .is_err()
+    {
+        return; // the tab is gone (closed / reset while connecting): nothing to run for
+    }
     if !copy_eligible(&stmt) {
         // buffered path (DML/DDL/SET/…): runs to completion in autocommit, then the session closes
         let flow = run_buffered(&mut client, &st);
@@ -1610,6 +1687,11 @@ fn multisession_statement(
     }
     let ncols = cols.len();
     let token = client.cancel_token(); // before open_copy: `buf` borrows the client below
+    let kill = Kill {
+        params: &params,
+        pid,
+        token: &token,
+    };
     let mut buf = match open_copy(&mut client, &stmt) {
         Ok(b) => b,
         // copy failed OR a user cancel during execution → show the error; don't re-run the
@@ -1653,7 +1735,7 @@ fn multisession_statement(
                 .is_err()
             {
                 // UI gone — close the never-served stream and stop the batch
-                end_copy_early(&mut buf, &token);
+                end_copy_early(&mut buf, &kill);
                 let _ = started.send(StartOutcome::Failed);
                 return;
             }
@@ -1670,7 +1752,7 @@ fn multisession_statement(
             // first page landed — the coordinator may start the next statement NOW; this thread
             // stays parked on the stream until it ends
             let _ = started.send(StartOutcome::Ok);
-            let dead = serve_lazy(&mut buf, ncols, sid, end, &tx, &cmd_rx, &stop, &token);
+            let dead = serve_lazy(&mut buf, ncols, sid, end, &tx, &cmd_rx, &stop, &kill);
             if dead {
                 // the connection broke during the close — the grid is incomplete; say so instead
                 // of leaving it parked forever

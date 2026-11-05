@@ -9,6 +9,7 @@
 
 use crate::connections::ConnParams;
 use crate::metadata::MetaCol;
+use eframe::egui;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 
@@ -60,10 +61,33 @@ impl Drop for DetailsHandle {
 
 /// Spawn the details worker. `stmt_timeout_ms` bounds each attribute query; the connection idles
 /// closed after `idle`.
-pub(crate) fn start(params: ConnParams, stmt_timeout_ms: u64, idle: Duration) -> DetailsHandle {
+/// The worker's reply channel plus the egui context to wake with it: a reply means a frame,
+/// so the UI never polls while a tab loads. `wake` is `None` in tests.
+struct Out {
+    tx: Sender<DetailsReply>,
+    wake: Option<egui::Context>,
+}
+
+impl Out {
+    fn send(&self, m: DetailsReply) {
+        if self.tx.send(m).is_ok()
+            && let Some(ctx) = &self.wake
+        {
+            ctx.request_repaint();
+        }
+    }
+}
+
+pub(crate) fn start(
+    params: ConnParams,
+    stmt_timeout_ms: u64,
+    idle: Duration,
+    wake: Option<egui::Context>,
+) -> DetailsHandle {
     let (req_tx, req_rx) = std::sync::mpsc::channel::<DetailsReq>();
     let (rep_tx, rep_rx) = std::sync::mpsc::channel::<DetailsReply>();
-    std::thread::spawn(move || run(params, stmt_timeout_ms, idle, req_rx, rep_tx));
+    let out = Out { tx: rep_tx, wake };
+    std::thread::spawn(move || run(params, stmt_timeout_ms, idle, req_rx, out));
     DetailsHandle {
         req: req_tx,
         rx: rep_rx,
@@ -90,7 +114,7 @@ fn run(
     stmt_timeout_ms: u64,
     idle: Duration,
     req_rx: Receiver<DetailsReq>,
-    rep_tx: Sender<DetailsReply>,
+    out: Out,
 ) {
     use std::sync::mpsc::RecvTimeoutError;
     let mut client: Option<postgres::Client> = None;
@@ -109,7 +133,7 @@ fn run(
                         Ok(c) => client = Some(c),
                         Err(e) => {
                             // leave client None so the next request retries the connect
-                            let _ = rep_tx.send(DetailsReply {
+                            out.send(DetailsReply {
                                 req_id,
                                 result: Err(DetailsErr::Other(e)),
                             });
@@ -143,7 +167,7 @@ fn run(
                         }
                     }
                 };
-                let _ = rep_tx.send(DetailsReply { req_id, result });
+                out.send(DetailsReply { req_id, result });
             }
             Err(RecvTimeoutError::Timeout) => client = None, // close the idle connection
             Err(RecvTimeoutError::Disconnected) => return,

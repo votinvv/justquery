@@ -24,11 +24,16 @@ pub type Pos = (usize, usize);
 
 const MAX_RANGE_BYTES: usize = 256 * 1024 * 1024; // get_text_range / copy limit
 const LINE_CACHE_MAX: usize = 10_000;
+/// …and by text bytes (mile-long lines must not pin hundreds of megabytes).
+const LINE_CACHE_BYTES_MAX: usize = 64 * 1024 * 1024;
 const MERGE_WINDOW_S: f64 = 1.0; // merge window for consecutive typing
 /// Maximum number of transactions in the undo log: the oldest are evicted so the log does not grow
 /// without bound over a very long editing session (each transaction holds copies of old/new bytes).
 /// Generous depth.
 const UNDO_MAX: usize = 4000;
+/// …and by bytes: every transaction owns copies of its old/new text, so a few Select-All +
+/// Paste cycles on a big script would otherwise keep gigabytes alive for 4000 steps.
+const UNDO_BYTES_MAX: usize = 256 * 1024 * 1024;
 /// Files larger than this are opened in the background (with progress in the status bar).
 pub const ASYNC_THRESHOLD: u64 = 4 * 1024 * 1024;
 
@@ -130,6 +135,7 @@ pub struct Document {
     last_edit_was_typing: bool,
 
     line_cache: HashMap<usize, (String, usize)>, // line n → (text without EOL, char count)
+    line_cache_bytes: usize,                     // text bytes held by `line_cache`
     temp_files: Vec<PathBuf>,
     /// Accumulator for the "first changed line" since the last read (for cache invalidation).
     change_start: Option<usize>,
@@ -166,6 +172,7 @@ impl Document {
             last_edit_time: None,
             last_edit_was_typing: false,
             line_cache: HashMap::new(),
+            line_cache_bytes: 0,
             temp_files: Vec::new(),
             change_start: None,
         }
@@ -199,13 +206,13 @@ impl Document {
             let mut cb = progress
                 .as_deref_mut()
                 .map(|cb| move |p: u8| cb((p as f32 * 0.4) as u8));
+            doc.temp_files.push(dst.clone()); // registered first: a failed transcode leaves no orphan
             encodings::transcode_to_utf8(
                 path,
                 &dst,
                 enc,
                 cb.as_mut().map(|c| c as &mut dyn FnMut(u8)),
             )?;
-            doc.temp_files.push(dst.clone());
             (dst, true)
         };
         doc.attach_origin(&origin_path, owns)?;
@@ -374,9 +381,13 @@ impl Document {
             let raw = self.pt.read(start as usize, (end - start) as usize);
             let text = String::from_utf8_lossy(Self::strip_eol(&raw)).into_owned();
             let chars = text.chars().count(); // compute the length once and cache it alongside
-            if self.line_cache.len() >= LINE_CACHE_MAX {
+            if self.line_cache.len() >= LINE_CACHE_MAX
+                || self.line_cache_bytes >= LINE_CACHE_BYTES_MAX
+            {
                 self.line_cache.clear(); // simple strategy: overflowed — cleared
+                self.line_cache_bytes = 0;
             }
+            self.line_cache_bytes += text.len();
             self.line_cache.insert(n, (text, chars));
         }
         self.line_cache
@@ -607,11 +618,20 @@ impl Document {
         )
     }
 
-    /// Push a transaction onto the undo log, evicting the oldest when `UNDO_MAX` overflows.
+    /// Push a transaction onto the undo log, evicting the oldest while the log is over
+    /// `UNDO_MAX` transactions or `UNDO_BYTES_MAX` bytes of edit text.
     fn push_undo(&mut self, txn: Vec<EditItem>) {
         self.undo.push(txn);
-        if self.undo.len() > UNDO_MAX {
-            let excess = self.undo.len() - UNDO_MAX;
+        let bytes = |t: &Vec<EditItem>| t.iter().map(|e| e.old.len() + e.new.len()).sum::<usize>();
+        let mut total: usize = self.undo.iter().map(bytes).sum();
+        let mut excess = 0;
+        while self.undo.len() - excess > 1
+            && (self.undo.len() - excess > UNDO_MAX || total > UNDO_BYTES_MAX)
+        {
+            total -= bytes(&self.undo[excess]);
+            excess += 1;
+        }
+        if excess > 0 {
             self.undo.drain(0..excess);
             // The save-point is an index into the undo log; eviction shifts it down. If it was
             // among the evicted transactions it can no longer be reached → drop it (the document

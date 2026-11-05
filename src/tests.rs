@@ -637,12 +637,12 @@ fn connection_tab_save_commits() {
         name: "newconn".into(),
         ..Default::default()
     });
-    assert!(app.cur().is_some_and(|t| t.dirty())); // new connection starts dirty
+    assert!(app.cur().is_some_and(|t| app.conn_unsaved(t))); // a new connection starts unsaved
     app.commit_conn_tab(); // in-memory only (no disk write in tests)
     assert_eq!(app.connections.len(), 1);
     assert_eq!(app.connections[0].name, "newconn");
     assert!(app.connections[0].id != 0);
-    assert!(app.cur().is_some_and(|t| !t.dirty())); // saved → clean
+    assert!(app.cur().is_some_and(|t| !app.conn_unsaved(t))); // saved → clean
 }
 
 #[test]
@@ -670,7 +670,6 @@ fn connection_tab_undo_redo_and_dirty_reconcile() {
             c.user = "someone".into();
         }
         t.conn_undo.push(saved.clone());
-        t.conn_dirty = true;
     }
     app.conn_tab_undo();
     let c = app.cur().unwrap().conn().unwrap().clone();
@@ -678,14 +677,14 @@ fn connection_tab_undo_redo_and_dirty_reconcile() {
     assert_eq!(c.user, "u");
     assert_eq!(c.id, 3, "identity fields never travel through undo");
     assert!(
-        !app.cur().unwrap().conn_dirty,
+        !app.conn_unsaved(app.cur().unwrap()),
         "back at the saved state → clean"
     );
 
     app.conn_tab_redo();
     let c = app.cur().unwrap().conn().unwrap().clone();
     assert_eq!(c.host, "new-host");
-    assert!(app.cur().unwrap().conn_dirty);
+    assert!(app.conn_unsaved(app.cur().unwrap()));
 
     // an undo with nothing on the stack is a no-op (no panic, nothing changes)
     app.conn_tab_undo();
@@ -717,7 +716,7 @@ fn toolbar_save_gating_by_tab_kind() {
         ..Default::default()
     });
     assert!(app.can_save()); // brand-new connection → conn_dirty
-    assert!(app.can_save_as()); // Export to .conn
+    assert!(!app.can_save_as()); // a connection has no Save As (Export is gone)
 
     // The About page is read-only — neither Save nor Save As applies (its whole verb row is dimmed).
     let mut app = JustQueryApp::default();
@@ -997,11 +996,13 @@ fn smoke_conn_chip_opens_connection() {
 
 // ---------------------------------------------------------------- live metadata (needs a DB)
 
-/// Connection params of the live-DB tests (`#[ignore]`): postgres/postgres @ localhost, port 5432
-/// unless `JQ_TEST_PORT` says otherwise (so a throwaway container can sit beside a dev server).
+/// Connection params of the live-DB tests (`#[ignore]`): postgres/postgres @ 127.0.0.1, port 5432
+/// unless `JQ_TEST_HOST` / `JQ_TEST_PORT` say otherwise (so a throwaway container can sit beside
+/// a dev server). Not "localhost": on Windows that tries ::1 first, and a Docker-published port
+/// does not answer there — every connect would eat a 5 s timeout before falling back.
 fn live_params() -> crate::connections::ConnParams {
     crate::connections::ConnParams {
-        host: "localhost".into(),
+        host: std::env::var("JQ_TEST_HOST").unwrap_or_else(|_| "127.0.0.1".into()),
         port: std::env::var("JQ_TEST_PORT").unwrap_or_else(|_| "5432".into()),
         db: "postgres".into(),
         user: "postgres".into(),
@@ -1173,13 +1174,18 @@ fn live_collector_cadence() {
         schemas: Some(vec!["public".to_owned()]), // small scan
     };
     let shared = std::sync::Arc::new(SharedStore::default());
-    let handle = start(p, settings, shared);
+    let handle = start(p, settings, shared, None);
 
     let mut scans = 0usize;
     let deadline = Instant::now() + Duration::from_millis(12_500);
     while Instant::now() < deadline {
         match handle.rx.recv_timeout(Duration::from_millis(250)) {
-            Ok(CollectorMsg::Log(l)) if l.text.starts_with("scan:") => scans += 1,
+            Ok(CollectorMsg::Log(l)) => {
+                println!("{} {}", l.time, l.text);
+                if l.text.starts_with("scan:") {
+                    scans += 1;
+                }
+            }
             Ok(_) => {}
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
@@ -1314,7 +1320,7 @@ fn live_lazy_copy_stream() {
                 let _ = cmd_tx.as_ref().unwrap().send(if more_seen == 1 {
                     FetchCmd::More(100)
                 } else {
-                    FetchCmd::All
+                    FetchCmd::All { budget: 100 << 20 }
                 });
             }
             ExecMsg::LazyEnd { error, .. } => {
@@ -1486,7 +1492,7 @@ fn live_multisession() {
 
     // ---- after the batch: defetch BOTH grids to their ends ----
     for cmd in streams.values() {
-        let _ = cmd.send(FetchCmd::All);
+        let _ = cmd.send(FetchCmd::All { budget: 100 << 20 });
     }
     let mut ended = 0usize;
     loop {
@@ -1714,7 +1720,6 @@ fn rebuild_view_sorts_and_re_sorts_on_growth() {
 
     // a lazy batch arrives → mark dirty, rebuild, and the new row slots into place
     rs.rows.push(mk(Some("5"), "e"));
-    rs.view_dirty = true;
     rs.rebuild_view();
     let visible: Vec<Option<&str>> = (0..rs.rows.len())
         .map(|r| rs.rows[rs.data_row(r)].cell(0))
@@ -2168,4 +2173,500 @@ fn live_control_connection() {
         Ok(crate::control::ControlMsg::Lost(reason)) => println!("lost: {reason}"),
         Err(e) => panic!("the lost control connection was not reported: {e}"),
     }
+}
+
+// ---------------------------------------------------------------- run model (channel-driven)
+
+/// A fake parked stream on tab 0: its handle on the tab, its command receiver returned.
+fn park_fake_stream(
+    a: &mut JustQueryApp,
+    stream: u32,
+) -> std::sync::mpsc::Receiver<connections::FetchCmd> {
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+    a.tabs[0].streams.push(crate::StreamCtl {
+        stream,
+        cmd: cmd_tx,
+        stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    cmd_rx
+}
+
+fn lazy_begin(
+    stream: u32,
+) -> (
+    connections::ExecMsg,
+    std::sync::mpsc::Receiver<connections::FetchCmd>,
+) {
+    let (cmd, cmd_rx) = std::sync::mpsc::channel();
+    let msg = connections::ExecMsg::LazyBegin {
+        stream,
+        cols: vec!["a".into()],
+        sql: "select 1".into(),
+        label: "Select_1".into(),
+        cmd,
+        stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    (msg, cmd_rx)
+}
+
+#[test]
+fn multisession_start_phase_keeps_the_tab_busy_while_a_grid_parks() {
+    // statement 1 parks after its first page while statement 2 is still executing: the tab
+    // stays running (Execute dimmed, Stop live) until BatchDone — and the parked servant's
+    // cancel token / pid are dropped so a Stop can't hit the parked backend
+    let mut a = app_with_sql("select 1; select 2");
+    let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let t = &mut a.tabs[0];
+        t.exec_rx = Some(rx);
+        t.exec_mode = crate::RunMode::Multi;
+        t.running = true;
+        t.run_timing = true;
+        t.backend_pid = 4242;
+    }
+    let (begin, _cmd_rx) = lazy_begin(7);
+    tx.send(begin).unwrap();
+    tx.send(connections::ExecMsg::LazyMore {
+        stream: 7,
+        budget_hit: false,
+    })
+    .unwrap();
+    a.poll_exec(&test_ctx());
+    let t = &a.tabs[0];
+    assert!(t.running && t.run_timing, "later statements still execute");
+    assert!(
+        t.exec_cancel.is_none() && t.backend_pid == 0,
+        "parked servant: no Stop target"
+    );
+    assert_eq!(t.streams.len(), 1);
+
+    tx.send(connections::ExecMsg::BatchDone).unwrap();
+    a.poll_exec(&test_ctx());
+    let t = &a.tabs[0];
+    assert!(
+        !t.running && !t.run_timing,
+        "the start phase is over; the parked grid is idle"
+    );
+    assert!(
+        t.exec_rx.is_some(),
+        "a parked stream keeps the run channel open"
+    );
+}
+
+#[test]
+fn stop_escalation_ends_with_the_execution_phase() {
+    // a force-stop confirmed during a multisession batch must not linger: once BatchDone lands
+    // the next fetch on a parked grid would otherwise trip the 3 s "abandon the session" check
+    let mut a = app_with_sql("select 1; select 2");
+    let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let t = &mut a.tabs[0];
+        t.exec_rx = Some(rx);
+        t.exec_mode = crate::RunMode::Multi;
+        t.running = true;
+        t.run_timing = true;
+        t.stop_requested = true;
+        t.stop_since = Some(std::time::Instant::now());
+        t.force_stop_at = Some(std::time::Instant::now());
+    }
+    let _cmd_rx = park_fake_stream(&mut a, 7);
+    tx.send(connections::ExecMsg::BatchDone).unwrap();
+    a.poll_exec(&test_ctx());
+    let t = &a.tabs[0];
+    assert!(t.force_stop_at.is_none() && t.stop_since.is_none() && !t.stop_requested);
+    assert!(!t.running);
+}
+
+#[test]
+fn parked_stream_idle_clock_restarts_when_a_fetch_settles() {
+    // the idle timeout counts from the last SETTLED fetch, not from when it was sent: a page that
+    // took longer than the timeout must not be closed the instant it lands
+    let mut a = app_with_sql("select 1");
+    a.settings.results.stream_idle_secs = 300;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cmd_rx = park_fake_stream(&mut a, 0);
+    {
+        let t = &mut a.tabs[0];
+        t.exec_rx = Some(rx);
+        t.exec_mode = crate::RunMode::Session;
+        t.running = true;
+        t.last_fetch = Some(std::time::Instant::now() - std::time::Duration::from_secs(1000));
+        let mut rs = ResultSet::new(vec!["a".into()], vec![]);
+        rs.lazy = true;
+        rs.fetching = true;
+        t.panel.push(ResultTab::Data(rs));
+    }
+    tx.send(connections::ExecMsg::LazyMore {
+        stream: 0,
+        budget_hit: false,
+    })
+    .unwrap();
+    a.poll_exec(&test_ctx());
+    assert!(!a.tabs[0].running);
+    assert!(a.tabs[0]
+        .last_fetch
+        .is_some_and(|l| l.elapsed().as_secs() < 5));
+    a.close_idle_streams();
+    assert_eq!(
+        a.tabs[0].streams.len(),
+        1,
+        "a freshly settled stream is not idle"
+    );
+    assert!(cmd_rx.try_recv().is_err(), "no Close was sent");
+    // …but one idle for longer than the timeout is closed (Close, not Abandon: the session stays)
+    a.tabs[0].last_fetch = Some(std::time::Instant::now() - std::time::Duration::from_secs(301));
+    a.close_idle_streams();
+    assert!(a.tabs[0].streams.is_empty());
+    assert!(matches!(
+        cmd_rx.try_recv(),
+        Ok(connections::FetchCmd::Close)
+    ));
+}
+
+#[test]
+fn a_run_launched_while_the_worker_closes_a_stream_is_queued_and_stop_drops_it() {
+    // the worker still owns the session while it drains a closed stream (`exec_rx` lives until
+    // `Done`): a run launched then waits for it instead of opening a second session; a Stop
+    // meanwhile simply drops the queued run
+    let mut a = app_with_sql("select 2");
+    let (_tx, rx) = std::sync::mpsc::channel::<connections::ExecMsg>();
+    {
+        let t = &mut a.tabs[0];
+        t.exec_rx = Some(rx);
+        t.exec_mode = crate::RunMode::Session;
+        t.running = false; // the drain window: nothing visibly runs
+    }
+    a.launch_run(
+        0,
+        vec![("select 2".into(), 1)],
+        None,
+        crate::RunMode::Session,
+    );
+    let t = &a.tabs[0];
+    assert!(t.pending_exec.is_some(), "queued behind the closing stream");
+    assert!(t.running, "busy at once, so a second launch can't race in");
+    a.cancel_running_query();
+    let t = &a.tabs[0];
+    assert!(t.pending_exec.is_none() && !t.running && !t.stop_requested);
+}
+
+#[test]
+fn closing_a_tab_abandons_its_streams_and_the_panel_close_keeps_the_session() {
+    let mut a = app_with_sql("select 1");
+    let cmd_rx = park_fake_stream(&mut a, 0);
+    a.tabs[0].exec_mode = crate::RunMode::Session;
+    a.close_lazy_stream(0);
+    assert!(
+        matches!(cmd_rx.try_recv(), Ok(connections::FetchCmd::Close)),
+        "session stream: Close"
+    );
+
+    let mut a = app_with_sql("select 1");
+    let cmd_rx = park_fake_stream(&mut a, 3);
+    a.tabs[0].exec_mode = crate::RunMode::Multi;
+    a.close_lazy_stream(0);
+    assert!(
+        matches!(cmd_rx.try_recv(), Ok(connections::FetchCmd::Abandon)),
+        "disposable session: Abandon"
+    );
+
+    let mut a = app_with_sql("select 1");
+    let cmd_rx = park_fake_stream(&mut a, 0);
+    a.tabs[0].exec_mode = crate::RunMode::Session;
+    a.close_tab(0);
+    assert!(
+        matches!(cmd_rx.try_recv(), Ok(connections::FetchCmd::Abandon)),
+        "tab gone: Abandon"
+    );
+}
+
+#[test]
+fn disarming_a_live_grid_marks_it_partial_and_a_status_sheet_has_a_null_line() {
+    let mut rs = ResultSet::new(vec!["a".into()], vec![]);
+    rs.lazy = true;
+    let mut panel = vec![ResultTab::Data(rs)];
+    crate::disarm_lazy_grids(&mut panel);
+    let ResultTab::Data(rs) = &panel[0] else {
+        panic!()
+    };
+    assert!(rs.stale && rs.truncated && !rs.lazy);
+
+    let st = ResultSet::status(false, "x", 0, "boom");
+    assert!(
+        st.rows[0].is_null(1),
+        "no source line → a real NULL, not the dash as text"
+    );
+    assert_eq!(
+        ResultSet::status(true, "x", 12, "ok").rows[0].cell(1),
+        Some("12")
+    );
+}
+
+// ---------------------------------------------------------------- live: stream close verbs
+
+/// A direct control connection (never through the pooler) for `pg_stat_activity` checks.
+fn live_control() -> postgres::Client {
+    crate::connections::connect_session(&live_params()).expect("control connection")
+}
+
+fn backend_state(c: &mut postgres::Client, pid: i32) -> Option<(String, String)> {
+    c.query_opt(
+        "SELECT state, coalesce(wait_event, '') FROM pg_stat_activity WHERE pid = $1",
+        &[&pid],
+    )
+    .expect("pg_stat_activity")
+    .map(|r| (r.get::<_, Option<String>>(0).unwrap_or_default(), r.get(1)))
+}
+
+/// Park a huge COPY stream (the worker reads one page and stops; the backend fills the socket
+/// and blocks in `ClientWrite` — the user's PgBouncer scenario) and return everything needed to
+/// end it: the stream's command sender, the backend pid, the message receiver and the thread.
+fn park_huge_stream(
+    p: crate::connections::ConnParams,
+) -> (
+    std::sync::mpsc::Sender<crate::connections::FetchCmd>,
+    i32,
+    std::sync::mpsc::Receiver<crate::connections::ExecMsg>,
+    std::thread::JoinHandle<()>,
+) {
+    use crate::connections::{run_statements_worker, ExecMsg};
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stmts = vec![(
+        "SELECT g, repeat('x', 200) AS pad FROM generate_series(1, 5000000) g".to_owned(),
+        1usize,
+    )];
+    let h = std::thread::spawn(move || run_statements_worker(None, p, stmts, tx, 20));
+    let (mut pid, mut cmd) = (0i32, None);
+    loop {
+        match rx.recv().expect("worker channel") {
+            ExecMsg::Ready { pid: id, .. } => pid = id,
+            ExecMsg::LazyBegin { cmd: c, .. } => cmd = Some(c),
+            ExecMsg::LazyRows { .. } => {}
+            ExecMsg::LazyMore { .. } => break, // the first page landed: parked
+            other => panic!("unexpected message before the park: {}", msg_name(&other)),
+        }
+    }
+    assert!(pid > 0, "backend pid probed");
+    (
+        cmd.expect("LazyBegin handed the command channel"),
+        pid,
+        rx,
+        h,
+    )
+}
+
+fn msg_name(m: &crate::connections::ExecMsg) -> &'static str {
+    use crate::connections::ExecMsg::*;
+    match m {
+        Ready { .. } => "Ready",
+        Result(_) => "Result",
+        Status { .. } => "Status",
+        LazyBegin { .. } => "LazyBegin",
+        LazyRows { .. } => "LazyRows",
+        LazyMore { .. } => "LazyMore",
+        LazyEnd { .. } => "LazyEnd",
+        BatchDone => "BatchDone",
+        Done(_) => "Done",
+    }
+}
+
+/// Wait (≤ `secs`) for the backend to reach `ClientWrite` — the parked state.
+fn wait_client_write(ctl: &mut postgres::Client, pid: i32, secs: u64) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while std::time::Instant::now() < deadline {
+        if backend_state(ctl, pid).is_some_and(|(_, w)| w == "ClientWrite") {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
+}
+
+fn abandon_scenario(p: crate::connections::ConnParams, via: &str) {
+    let (cmd, pid, rx, h) = park_huge_stream(p);
+    let mut ctl = live_control();
+    assert!(
+        backend_state(&mut ctl, pid).is_some(),
+        "{via}: backend {pid} is there while parked"
+    );
+    let parked = wait_client_write(&mut ctl, pid, 5);
+    println!("live_abandon ({via}): backend {pid} parked in ClientWrite: {parked}");
+    let t0 = std::time::Instant::now();
+    cmd.send(crate::connections::FetchCmd::Abandon).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while backend_state(&mut ctl, pid).is_some() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        backend_state(&mut ctl, pid).is_none(),
+        "{via}: backend {pid} still alive {:?} after Abandon",
+        t0.elapsed()
+    );
+    // the worker reports the session gone and ends
+    let mut done_none = false;
+    while let Ok(m) = rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        if let crate::connections::ExecMsg::Done(c) = m {
+            done_none = c.is_none();
+            break;
+        }
+    }
+    assert!(
+        done_none,
+        "{via}: Abandon ends with Done(None) — the session was dropped"
+    );
+    h.join().unwrap();
+    println!(
+        "live_abandon ({via}) OK: backend gone in {:?}",
+        t0.elapsed()
+    );
+}
+
+fn close_scenario(p: crate::connections::ConnParams, via: &str) {
+    let (cmd, pid, rx, h) = park_huge_stream(p);
+    let mut ctl = live_control();
+    let parked = wait_client_write(&mut ctl, pid, 5);
+    println!("live_close ({via}): backend {pid} parked in ClientWrite: {parked}");
+    let t0 = std::time::Instant::now();
+    cmd.send(crate::connections::FetchCmd::Close).unwrap();
+    // Close = cancel + bounded drain: within the budget the worker either hands the session back
+    // (the cancel landed) or gives it up (Done(None)); either way the backend must not stay
+    // parked — it is idle (reusable session) or gone
+    let mut outcome = None;
+    while let Ok(m) = rx.recv_timeout(std::time::Duration::from_secs(10)) {
+        if let crate::connections::ExecMsg::Done(c) = m {
+            outcome = Some(c.is_some());
+            break;
+        }
+    }
+    let kept = outcome.expect("Done within 10 s");
+    let took = t0.elapsed();
+    assert!(
+        took < std::time::Duration::from_secs(6),
+        "{via}: Close took {took:?} — the drain must be bounded"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let settled = loop {
+        match backend_state(&mut ctl, pid) {
+            None => break true,
+            Some((state, _)) if state == "idle" => break true,
+            _ if std::time::Instant::now() > deadline => break false,
+            _ => std::thread::sleep(std::time::Duration::from_millis(100)),
+        }
+    };
+    assert!(
+        settled,
+        "{via}: backend {pid} neither idle nor gone after Close"
+    );
+    h.join().unwrap();
+    println!(
+        "live_close ({via}) OK in {took:?}: session {}",
+        if kept {
+            "kept (cancel landed)"
+        } else {
+            "dropped (drain budget)"
+        }
+    );
+}
+
+fn pgbouncer_params() -> Option<crate::connections::ConnParams> {
+    std::env::var("JQ_TEST_PGB_PORT")
+        .ok()
+        .map(|port| crate::connections::ConnParams {
+            port,
+            ..live_params()
+        })
+}
+
+// A tab close must end a parked backend at once — the socket close is the only thing that
+// reliably stops a backend blocked in ClientWrite, directly or behind a pooler. Run with:
+//   JQ_TEST_PORT=54329 JQ_TEST_PGB_PORT=64329 cargo test --release live_abandon -- --ignored --nocapture
+#[test]
+#[ignore]
+fn live_abandon_ends_the_parked_backend() {
+    abandon_scenario(live_params(), "direct");
+    match pgbouncer_params() {
+        Some(p) => abandon_scenario(p, "pgbouncer"),
+        None => println!("live_abandon: JQ_TEST_PGB_PORT unset — pooler scenario skipped"),
+    }
+}
+
+// A panel close keeps the tab's session when the cancel lands, and gives the session up within
+// the drain budget when it does not — never a drain of the whole tail. Run with:
+//   JQ_TEST_PORT=54329 JQ_TEST_PGB_PORT=64329 cargo test --release live_close -- --ignored --nocapture
+#[test]
+#[ignore]
+fn live_close_is_bounded_and_leaves_no_parked_backend() {
+    close_scenario(live_params(), "direct");
+    match pgbouncer_params() {
+        Some(p) => close_scenario(p, "pgbouncer"),
+        None => println!("live_close: JQ_TEST_PGB_PORT unset — pooler scenario skipped"),
+    }
+}
+
+// A failing statement stops a multisession batch exactly like a session run: nothing after it
+// starts. Run with:
+//   JQ_TEST_PORT=54329 cargo test --release live_multisession_stops -- --ignored --nocapture
+#[test]
+#[ignore]
+fn live_multisession_stops_at_the_failed_statement() {
+    use crate::connections::{run_statements_multisession, ExecMsg};
+    let p = live_params();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stmts = vec![
+        ("DROP TABLE IF EXISTS _jq_ms_stop".to_owned(), 1usize),
+        ("SELECT nope".to_owned(), 2),
+        ("CREATE TABLE _jq_ms_stop (id int)".to_owned(), 3),
+    ];
+    std::thread::spawn(move || run_statements_multisession(p, stmts, tx, 20));
+    let mut statuses = Vec::new();
+    while let Ok(m) = rx.recv() {
+        match m {
+            ExecMsg::Status { ok, line, text, .. } => statuses.push((ok, line, text)),
+            ExecMsg::BatchDone => break,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        statuses.len(),
+        2,
+        "the DROP, then the error — nothing after: {statuses:?}"
+    );
+    assert!(statuses[0].0 && statuses[0].1 == 1, "{statuses:?}");
+    assert!(
+        !statuses[1].0 && statuses[1].1 == 2 && statuses[1].2.contains("nope"),
+        "{statuses:?}"
+    );
+    let mut c = live_control();
+    let exists: bool = c
+        .query_one("SELECT to_regclass('_jq_ms_stop') IS NOT NULL", &[])
+        .unwrap()
+        .get(0);
+    assert!(
+        !exists,
+        "the CREATE after the failed statement must never run"
+    );
+}
+
+#[test]
+fn a_connect_attempt_times_out_instead_of_pinning_the_overlay() {
+    // the probe thread never answers (its sender is held alive, unanswered): past the deadline
+    // the attempt is reported as timed out, the staged identity dropped, the overlay gone
+    let mut app = JustQueryApp::default();
+    let (_tx, rx) = std::sync::mpsc::channel();
+    app.connect_rx = Some(rx);
+    app.connect_started = Some(std::time::Instant::now() - std::time::Duration::from_secs(21));
+    app.pending_label = "x".into();
+    app.poll_connect(&test_ctx());
+    assert!(app.connect_rx.is_none(), "the attempt was given up");
+    assert!(
+        app.error_modal
+            .as_deref()
+            .is_some_and(|m| m.contains("timed out")),
+        "{:?}",
+        app.error_modal
+    );
+    assert!(
+        app.pending_label.is_empty(),
+        "the staged identity is dropped"
+    );
 }

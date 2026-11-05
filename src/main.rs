@@ -21,6 +21,7 @@ use std::sync::Mutex;
 mod about;
 mod brand;
 mod catalog;
+mod chrome; // tab bar, status bar, island margins
 mod codeeditor;
 mod complete;
 mod connections;
@@ -41,15 +42,21 @@ mod meta_manager_modal;
 mod metadata;
 mod proc; // background-process scaffold for a tab (search)
 mod result; // the result-panel data model: rows, grids, sort
+mod result_panel; // the bottom result panel
+mod run; // the query run model, UI side
+pub(crate) use run::{PendingRun, RunMode, StreamCtl}; // the run model's types, at the root like `Tab`
 #[cfg(test)]
 mod sample; // demo data for the result-grid tests only (not shipped in the product)
 mod search; // background document search → grid
+mod settings;
+mod settings_ui;
 mod sqlentity; // SQL → result-tab label (the query's key entity; heuristic, first cut)
 mod startup;
 #[cfg(test)]
 mod tests;
 mod theme;
 mod titlebar;
+mod toolbar; // the main icon toolbar
 mod vscroll;
 mod widgets;
 mod winchrome;
@@ -87,6 +94,7 @@ mod ic {
     pub const COLLAPSE: &str = icons::CHEVRONS_DOWN;
     pub const MANAGER: &str = icons::PANEL_LEFT;
     pub const META: &str = icons::PANEL_TREE;
+    pub const SETTINGS: &str = icons::SETTINGS; // Settings Manager toggle + settings tabs
     pub const PLUS: &str = icons::PLUS;
     pub const SEARCH: &str = icons::FIND;
     // SCAN chip: ONE refresh glyph in every state — the COLOUR carries the state, not the glyph
@@ -151,10 +159,12 @@ fn main() -> eframe::Result<()> {
             options,
             Box::new(|cc| {
                 theme::setup_fonts(&cc.egui_ctx);
+                let settings = settings::Settings::load();
                 // restore the persisted theme BEFORE the first frame so there's no light flash
-                theme::set_theme(&cc.egui_ctx, Settings::load().app_theme());
+                theme::set_theme(&cc.egui_ctx, settings.app_theme());
                 let app = JustQueryApp {
                     connections: connections::load(), // restore saved connections
+                    settings,
                     ..Default::default()
                 };
                 doc::cleanup_temp_dir(24 * 3600); // sweep orphaned doc temp files (older than a day)
@@ -255,52 +265,8 @@ pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Res
     res
 }
 
-/// `%APPDATA%\JustQuery\settings.json` — app-wide preferences. Unknown keys are ignored and missing
-/// ones take their defaults, so the file stays forward/backward compatible.
-#[derive(serde::Serialize, serde::Deserialize, Default)]
-#[serde(default)]
-struct Settings {
-    /// `"light"` / `"dark"`; anything else reads as light.
-    theme: String,
-}
-
-impl Settings {
-    fn path() -> Option<PathBuf> {
-        Some(appdata_dir()?.join("settings.json"))
-    }
-
-    fn load() -> Self {
-        Self::path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
-    }
-
-    /// Best-effort: a preference that fails to persist is not worth an error modal.
-    fn save(&self) {
-        if let (Some(path), Ok(text)) = (Self::path(), serde_json::to_string_pretty(self)) {
-            let _ = write_atomic(&path, text.as_bytes());
-        }
-    }
-
-    fn app_theme(&self) -> theme::AppTheme {
-        if self.theme == "dark" {
-            theme::AppTheme::Dark
-        } else {
-            theme::AppTheme::Light
-        }
-    }
-}
-
-fn save_theme(t: theme::AppTheme) {
-    let mut s = Settings::load();
-    s.theme = match t {
-        theme::AppTheme::Dark => "dark",
-        theme::AppTheme::Light => "light",
-    }
-    .to_owned();
-    s.save();
-}
+// The preferences themselves (`settings.json`, one object per section) live in `settings.rs`;
+// the Settings Manager dock and the section tabs in `settings_ui.rs`.
 
 // ============================================================
 // App icon (coral rounded square — matches the in-app logo)
@@ -459,35 +425,12 @@ enum PendingConn {
 pub(crate) enum LeftPanel {
     Database,
     Metadata,
+    Settings,
 }
 
-/// Idle timeout for a live lazy stream: after this long with no fetch/interaction we cancel the
-/// stream (it holds a server snapshot/locks the whole time) but keep the connection. Future: a
-/// per-connection setting.
-const LAZY_IDLE_SECS: u64 = 300;
-
-/// Default on-screen rows for a fresh result panel: the panel auto-sizes so exactly this many rows
-/// fit, until the user drags the panel to their own size.
+/// Placeholder incremental-fetch page size for a tab that has never run; the live value (the panel
+/// auto-size and the first page) is `settings.results.default_rows`.
 const DEFAULT_RESULT_ROWS: usize = 10;
-
-/// Tooltip of the "Execute in separate sessions" verb (the toolbar button + Ctrl+F8): what the
-/// mode does and what it gives up, spelled out once, here.
-const MULTI_RUN_TIP: &str = "Execute selection / all in separate sessions (Ctrl+F8) — each \
-     statement gets its own session; every result stays fetchable; no session state (temp \
-     tables, SET)";
-
-/// Multisession settle check: the start phase ended (`BatchDone` seen) and no parked stream
-/// remains → the run is over for the tab. Clears the exec channel and run flags — unlike the
-/// session run's `Done`, no client comes back (the tab's session was never used; servants of
-/// closed streams may still be draining on their own threads, their sends just fail). Returns
-/// whether it settled now.
-fn multisession_settled(t: &mut Tab) -> bool {
-    if t.exec_mode != RunMode::Multi || !t.batch_done || !t.streams.is_empty() {
-        return false;
-    }
-    t.end_run();
-    true
-}
 
 /// A tab's document: loading in the background or ready. `Detached` — temporarily taken by the editor.
 pub(crate) enum TabDoc {
@@ -511,50 +454,9 @@ enum TabKind {
     /// Opened from the status-bar `scan` chip; a singleton. (The live control-connection view lives
     /// on the active connection's settings tab, not a separate page.)
     Scan,
-}
-
-/// A run deferred until the tab's current lazy stream closes: the split statements (each with its
-/// 1-based source line), the optional result-sheet index to refresh in place, and the mode to
-/// launch in once the connection returns.
-type PendingRun = (Vec<(String, usize)>, Option<usize>, RunMode);
-
-/// How a run executes its statements. The main Run button (F8) always runs in [`RunMode::Session`];
-/// the plaque next to it offers a SECOND action that runs in [`RunMode::Multi`]. Each tab remembers
-/// the mode its current/last run used (`Tab::exec_mode`).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RunMode {
-    /// The main Run button (F8): statements run in sequence on the tab's ONE session connection
-    /// (session state — temp tables, SET — persists). A SINGLE-statement run keeps the
-    /// defetchable COPY stream; a multi-statement run caps every statement server-side (LIMIT)
-    /// so the session comes back free.
-    Session,
-    /// The plaque's second action: every statement gets its OWN fresh session, each grid stays
-    /// defetchable (its stream parks on its session) at the cost of all session state.
-    /// Statements still start one at a time, and DML finishes before the next statement begins.
-    Multi,
-}
-
-/// One live lazy stream's UI-side handle: what `LazyBegin` registered — the worker's command
-/// channel (More / All / Rest / Close) and its lightning-pause flag — keyed by the stream id.
-struct StreamCtl {
-    stream: u32,
-    cmd: std::sync::mpsc::Sender<connections::FetchCmd>,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl StreamCtl {
-    /// Trip the lightning flag (a fetch pumping right now pauses promptly instead of finishing a
-    /// 100 MB pull) and tell the worker to close: it ends the stream through its cancel ladder
-    /// (`end_copy_early` owns the CancelRequest, so no stray signal outlives the stream).
-    fn close(&self) {
-        self.pause();
-        let _ = self.cmd.send(connections::FetchCmd::Close);
-    }
-
-    /// Trip the lightning flag only: an in-flight fetch pauses, the stream stays open.
-    fn pause(&self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
+    /// One section of the app preferences, opened from the Settings Manager; a singleton per
+    /// section. Its edits live in `Tab::settings_draft` (see `settings_ui`).
+    Settings(settings::Section),
 }
 
 /// One tab. Most are SQL text editors; the `kind` discriminates the connection-settings form,
@@ -566,7 +468,8 @@ struct Tab {
     doc: TabDoc,           // the text lives in the document model (piece table + mmap)
     kind: TabKind,         // SQL / Connection / Meta / About / Scan — the tab's type
     path: Option<PathBuf>, // backing file (.sql), if opened from / saved to disk
-    conn_dirty: bool,      // unsaved edits to the connection FORM (SQL tabs check doc.modified())
+    // a settings tab's draft (the section is in `kind`): `*` = its section differs from App::settings
+    settings_draft: Option<settings::Settings>,
     // ---- the single bottom result panel: SQL grids, status/errors, search results ----
     // Run (SQL Execute) clears the list; Search adds a sheet.
     panel: Vec<ResultTab>,
@@ -649,7 +552,7 @@ impl Tab {
             doc: TabDoc::Ready(Box::new(doc::Document::new_empty())),
             kind: TabKind::Sql,
             path: None,
-            conn_dirty: false,
+            settings_draft: None,
             panel: Vec::new(),
             panel_active: 0,
             result_height: 300.0,
@@ -716,6 +619,7 @@ impl Tab {
             TabKind::Meta(_) => ic::META,
             TabKind::About => ic::SCAN,
             TabKind::Scan => ic::SCAN,
+            TabKind::Settings(_) => ic::SETTINGS,
         };
         let spinning = matches!(self.kind, TabKind::Sql) && self.run_timing;
         widgets::TabMark {
@@ -840,12 +744,9 @@ impl Tab {
         self.doc = TabDoc::Ready(d);
     }
 
-    /// Unsaved changes: the connection form has its own flag, the editor uses the document; the
-    /// About / Scan / Meta pages don't edit a document, so they are always "clean".
+    /// Unsaved changes in the tab's DOCUMENT. A connection form, the Scan page and a settings
+    /// section keep their pending state elsewhere — see `App::tab_unsaved`.
     fn dirty(&self) -> bool {
-        if matches!(self.kind, TabKind::Connection(_)) {
-            return self.conn_dirty;
-        }
         matches!(&self.doc, TabDoc::Ready(d) if d.modified())
     }
 
@@ -872,84 +773,6 @@ impl Tab {
         let e = d.line_length(last);
         d.get_text_range((0, 0), (last, e)).ok()
     }
-
-    /// Cumulative-load rebase for a sheet landing at `refresh_idx`: a Refresh's run clock starts
-    /// at its own single statement, while the timer display subtracts the PREVIOUS sheet's
-    /// cumulative time (`run_timer_text`) — add that back in, so the shown duration is this run's
-    /// real one. A no-op outside a Refresh.
-    fn rebase_refresh_elapsed(
-        &self,
-        e: Option<std::time::Duration>,
-    ) -> Option<std::time::Duration> {
-        match (self.refresh_idx, e) {
-            (Some(ri), Some(e)) => {
-                let prev = self
-                    .panel
-                    .iter()
-                    .take(ri)
-                    .filter_map(|s| match s {
-                        ResultTab::Data(rs) => rs.load_elapsed,
-                        _ => None,
-                    })
-                    .next_back()
-                    .unwrap_or_default();
-                Some(prev + e)
-            }
-            (_, e) => e,
-        }
-    }
-
-    /// Reset the per-run status model: the run-timing flag, the Stop escalation, the per-statement
-    /// placeholders and the multisession start-phase flag. A fresh run starts from here, and
-    /// [`Self::end_run`] ends every run through it.
-    fn reset_run_status(&mut self) {
-        self.run_timing = false;
-        self.stop_requested = false;
-        self.stop_since = None;
-        self.last_cancel_shot = None;
-        self.force_stop_at = None;
-        self.run_stmt_count = 0;
-        self.run_labels.clear();
-        self.batch_done = false;
-    }
-
-    /// Return the tab to idle after a run: the exec channel and its timers go, every stream handle
-    /// is dropped, the status model resets, and a grid still flagged live is disarmed (`stale`).
-    /// THE one place a run ends — the session run's `Done`, a settled multisession batch and an
-    /// abandoned session all come through here, so no path can leave a spinner, a placeholder tab
-    /// or a ticking timer behind.
-    fn end_run(&mut self) {
-        self.exec_rx = None;
-        self.exec_cancel = None;
-        self.exec_start = None;
-        self.last_fetch = None;
-        self.streams.clear();
-        self.running = false;
-        self.refresh_idx = None;
-        self.reset_run_status();
-        disarm_lazy_grids(&mut self.panel);
-    }
-
-    /// Drop this tab's session connection and abandon any in-flight query, returning the tab to
-    /// the "no session" state. Shared by connect / disconnect / kill so a (re)connect starts clean
-    /// (dropping `exec_rx` makes the worker's sends fail, so it drops its client when it finishes).
-    fn reset_session(&mut self) {
-        // abort an in-flight query / lazy COPY stream server-side (the worker may be blocked reading)
-        if let Some(c) = self.exec_cancel.take() {
-            connections::spawn_cancel(c);
-        }
-        // trip every live stream's lightning flag (an in-flight pump pauses instead of finishing
-        // its pull) and tell its worker to close — dropping the sender alone would also work, but
-        // the Close goes through the worker's cancel ladder, which leaves no stray cancel behind
-        for ctl in self.streams.drain(..) {
-            ctl.close();
-        }
-        self.client = None;
-        self.pending_exec = None; // a deferred run can't fire once the session is gone — drop it
-                                  // the worker's `Done` (which ends a run) can't arrive once `exec_rx` is dropped — end it
-                                  // here, or a tab killed mid-run keeps a spinner / a phantom timer / a falsely armed grid
-        self.end_run();
-    }
 }
 
 /// Result of the background control-session connect: `(client, backend_pid, ssl)` or an error string.
@@ -962,6 +785,8 @@ struct JustQueryApp {
     conn_lost: Option<String>, // the active connection dropped: why (the chip turns red); None = fine
     window_title: String,      // last OS window title we pushed (avoid re-sending every frame)
     left_panel: Option<LeftPanel>, // which manager occupies the left dock (None = closed)
+    settings: settings::Settings, // app-wide preferences (settings.json) — the LIVE values
+    settings_sel: Option<settings::Section>, // the Settings Manager's selected row
     conn_sel: Vec<u64>,        // selected connection ids (left-click; Ctrl/Shift multi-select)
     conn_anchor: Option<usize>, // Shift-range anchor into the connection list
     // ---- Metadata Manager ----
@@ -1011,6 +836,7 @@ struct JustQueryApp {
     main_ssl: Option<bool>,
     // in-flight main connect (background thread) → Ok((client, pid, ssl)) / Err(message)
     connect_rx: Option<std::sync::mpsc::Receiver<ConnectResult>>,
+    connect_started: Option<std::time::Instant>, // when the attempt began (its deadline)
     pending_label: String, // "user@db" to show once the in-flight connect succeeds
     pending_conn_id: Option<u64>, // the in-flight connect's target connection id
     pending_params: Option<connections::ConnParams>, // the in-flight connect's resolved credentials
@@ -1063,6 +889,8 @@ struct JustQueryApp {
     focus_grace: u8, // frames to keep re-grabbing editor focus after new/open (survive click-clear)
     prev_focused: bool, // viewport focus last frame (edge-detect alt-tab return in raw_input_hook)
     last_pointer: Option<egui::Pos2>, // last valid cursor pos, re-seeded on focus regain
+    egui_ctx: Option<egui::Context>, // the UI context (set on the first frame) — handed to
+                     // background workers so a message of theirs wakes the UI instead of the UI polling them
 }
 
 impl Default for JustQueryApp {
@@ -1073,6 +901,8 @@ impl Default for JustQueryApp {
             conn_lost: None,
             window_title: String::new(),
             left_panel: None,
+            settings: settings::Settings::default(), // loaded from disk in main()
+            settings_sel: None,
             conn_sel: Vec::new(),
             conn_anchor: None,
             collector: None,
@@ -1110,6 +940,7 @@ impl Default for JustQueryApp {
             main_conn_since: None,
             main_ssl: None,
             connect_rx: None,
+            connect_started: None,
             pending_label: String::new(),
             pending_conn_id: None,
             pending_params: None,
@@ -1142,6 +973,7 @@ impl Default for JustQueryApp {
             focus_grace: 0,
             prev_focused: true,
             last_pointer: None,
+            egui_ctx: None,
         }
     }
 }
@@ -1169,146 +1001,6 @@ impl JustQueryApp {
         }
         let text = ed.selection_text(d).ok()?;
         Some((text, ed.sel_start_line()))
-    }
-    /// The active tab's result-panel labels + leading marks (one per sheet). A SQL data sheet gets a
-    /// table glyph tinted by state with `(N rows)` / `(N… rows)`; while it loads the first page of the
-    /// initial run it spins and shows `(elapsed)`. The Probe (Find) sheet keeps the find glyph.
-    fn result_strip(&self) -> (Vec<String>, Vec<widgets::TabMark>) {
-        let Some(t) = self.cur() else {
-            return (Vec::new(), Vec::new());
-        };
-        let mut labels = Vec::with_capacity(t.panel.len() + 1);
-        let mut marks = Vec::with_capacity(t.panel.len() + 1);
-        let mut data_count = 0usize;
-        for sheet in &t.panel {
-            match sheet {
-                ResultTab::Data(rs) => {
-                    data_count += 1;
-                    let base = rs.label();
-                    if rs.fetching && t.run_timing {
-                        // still loading (initial first page, or a Refresh) → spinner; name only (the
-                        // run timer lives in the status bar now)
-                        labels.push(base.to_owned());
-                        marks.push(widgets::TabMark {
-                            spinning: true,
-                            glyph: ic::OBJ_TABLE,
-                            tint: None,
-                        });
-                    } else {
-                        // settled sheet: name + the row count in brackets — `0` for a command/error/empty
-                        // set, `…` when more rows remain on the server. Pill is neutral; only errors are red.
-                        let n = if rs.is_status { 0 } else { rs.rows.len() };
-                        let ell = if !rs.is_status && (rs.more || rs.truncated) {
-                            "…"
-                        } else {
-                            ""
-                        };
-                        labels.push(format!("{base} [{n}{ell}]"));
-                        marks.push(widgets::TabMark {
-                            spinning: false,
-                            glyph: ic::OBJ_TABLE,
-                            tint: rs.status_color(),
-                        });
-                    }
-                }
-                ResultTab::Probe(_) => {
-                    labels.push("Find".to_owned());
-                    marks.push(widgets::TabMark {
-                        spinning: false,
-                        glyph: icons::FIND,
-                        tint: None,
-                    });
-                }
-            }
-        }
-        // a statement that has started but not yet produced its sheet (a slow query still computing
-        // its first row) still gets ONE spinner tab — so each pending statement appears immediately,
-        // not only after it finishes
-        // once a statement has errored the batch stops there, so the remaining statements won't run —
-        // suppress the pending placeholder (avoids a phantom spinner tab in the frame before Done lands)
-        let aborted = matches!(t.panel.last(), Some(ResultTab::Data(rs)) if rs.err);
-        if t.run_timing && !aborted && data_count < t.run_stmt_count {
-            // name the pending tab from the statement's entity immediately (not a generic "Result")
-            let base = t
-                .run_labels
-                .get(data_count)
-                .map(|s| s.as_str())
-                .unwrap_or("Result");
-            labels.push(base.to_owned());
-            marks.push(widgets::TabMark {
-                spinning: true,
-                glyph: ic::OBJ_TABLE,
-                tint: None,
-            });
-        }
-        (labels, marks)
-    }
-    /// The status-bar run timer for the **active result tab** of the active SQL tab: that one result's
-    /// own time in seconds (microsecond precision) — its execution plus the incremental fetches accrued on
-    /// it (live while loading / fetching, frozen after). It is **not** a sum across statements: each
-    /// result tab carries its own time, and fetching more into one only grows that tab's value. `None` until a
-    /// run has started, or on a non-SQL tab.
-    fn run_timer_text(&self) -> Option<String> {
-        use std::time::Duration;
-        let t = self.cur()?;
-        if !matches!(t.kind, TabKind::Sql) {
-            return None;
-        }
-        let n = t.panel.len();
-        // the active "tab" may be the pending spinner placeholder for a statement that has STARTED but
-        // not yet produced its sheet — its index sits just past the real sheets (`panel_active >= n`,
-        // exactly as `result_body` detects it to show the Running pill). Its timer is the live elapsed
-        // of the currently-executing statement, so it must tick even while the user sits on that tab.
-        let on_pending = t.run_timing && t.panel_active >= n;
-        let active = t.panel_active.min(n.saturating_sub(1));
-        // cumulative load time of the Data sheet BEFORE the active one (0 if none) — or the last
-        // completed sheet when on the pending placeholder — subtracting it leaves the active
-        // statement's OWN execution time, so the timer never sums across statements. A Refresh run
-        // is a single statement whose clock started AT that statement: nothing to subtract (the
-        // sheets before it belong to an older run; their times would freeze this timer at zero).
-        let prev = if t.refresh_idx.is_some() {
-            Duration::ZERO
-        } else {
-            t.panel
-                .iter()
-                .take(if on_pending { n } else { active })
-                .filter_map(|s| match s {
-                    ResultTab::Data(rs) => rs.load_elapsed,
-                    _ => None,
-                })
-                .next_back()
-                .unwrap_or_default()
-        };
-        let live_exec = t
-            .exec_start
-            .map(|s| s.elapsed().saturating_sub(prev))
-            .unwrap_or_default();
-        let total = if on_pending {
-            live_exec // viewing the spinner placeholder of the statement still executing → ticking
-        } else {
-            match t.panel.get(active) {
-                Some(ResultTab::Data(rs)) => {
-                    if rs.fetching && rs.load_elapsed.is_none() {
-                        live_exec // still loading the first page → ticking
-                    } else {
-                        let own = rs
-                            .load_elapsed
-                            .map_or(Duration::ZERO, |c| c.saturating_sub(prev));
-                        let live_fetch = if rs.fetching {
-                            rs.fetch_started.map(|s| s.elapsed()).unwrap_or_default()
-                        // an incremental fetch of THIS tab
-                        } else {
-                            Duration::ZERO
-                        };
-                        own + rs.fetch_elapsed + live_fetch
-                    }
-                }
-                // no Data sheet yet (a slow query still computing) → the current statement's elapsed
-                _ if t.run_timing => live_exec,
-                _ => return None,
-            }
-        };
-        Some(format!("[{:.6} sec]", total.as_secs_f64()))
     }
     /// The active result sheet as a data grid (None on a Probe sheet / empty panel).
     fn cur_data(&self) -> Option<&ResultSet> {
@@ -1340,6 +1032,11 @@ impl JustQueryApp {
     fn is_scan_tab(&self) -> bool {
         self.cur().is_some_and(|t| matches!(t.kind, TabKind::Scan))
     }
+    /// True when the active tab is a settings section page.
+    pub(crate) fn is_settings_tab(&self) -> bool {
+        self.cur()
+            .is_some_and(|t| matches!(t.kind, TabKind::Settings(_)))
+    }
     /// True when the active tab is the settings page of the connection that is LIVE right now —
     /// the page whose two verbs are Execute = (re)connect and Stop = Disconnect. Other connection
     /// pages (a different, non-active connection) offer neither.
@@ -1352,297 +1049,43 @@ impl JustQueryApp {
     /// True when the active tab has UNSAVED work to save — Save (toolbar / menu / Ctrl+S) is dimmed
     /// otherwise, so it never offers to save a tab with no pending changes. By kind: SQL → the
     /// document is modified, OR the tab has no backing file yet (Save routes to Save As, so even an
-    /// empty new tab can be saved as an empty file); Connection → the form is edited (`conn_dirty`);
-    /// Scan → there are staged settings to Apply. Meta / About have nothing to save.
+    /// empty new tab can be saved as an empty file); Connection → the form differs from the saved list;
+    /// Scan → there are staged settings to Apply; Settings → the draft differs from the live
+    /// section. Meta / About have nothing to save.
     fn can_save(&self) -> bool {
         let Some(t) = self.cur() else { return false };
         match &t.kind {
             TabKind::Sql => t.dirty() || t.path.is_none(),
-            TabKind::Connection(_) => t.conn_dirty,
+            TabKind::Connection(_) => self.conn_unsaved(t),
             TabKind::Scan => self.can_apply_scan(),
+            TabKind::Settings(_) => self.settings_unsaved(t),
             TabKind::Meta(_) | TabKind::About => false,
         }
     }
 
     /// True when tab `i` has unsaved work: the document / form dirty flag (`Tab::dirty`), OR — for
     /// the Scan tab, whose pending state lives in `App` not the `Tab` — staged scan settings not yet
-    /// applied. Drives the `*` strip marker, the close-confirm and the quit-confirm, so a Scan tab
-    /// with a lit Save isn't closed silently.
+    /// applied, OR a settings draft that differs from the live values. Drives the `*` strip marker,
+    /// the close-confirm and the quit-confirm, so a tab with a lit Save isn't closed silently.
     fn tab_unsaved(&self, i: usize) -> bool {
         self.tabs.get(i).is_some_and(|t| {
-            t.dirty() || (matches!(t.kind, TabKind::Scan) && self.can_apply_scan())
+            t.dirty()
+                || (matches!(t.kind, TabKind::Scan) && self.can_apply_scan())
+                || self.settings_unsaved(t)
+                || self.conn_unsaved(t)
         })
     }
 
-    /// True when the active tab has a "Save As" / Export target: a text editor (SQL → save to a
-    /// new file) or a connection tab (→ Export the connection to a `.conn` file). Other pages
-    /// (About, Scan, metadata) have no Save-As target → the toolbar slot is dimmed.
+    /// True when the active tab has a "Save As" target: a text editor whose document is loaded
+    /// (SQL → save to a new file). Every other page has none → the toolbar slot is dimmed.
     fn can_save_as(&self) -> bool {
         self.cur()
-            .is_some_and(|t| t.is_editor() || matches!(t.kind, TabKind::Connection(_)))
-    }
-
-    /// Run the active SQL tab on a background thread, in `mode`. Session mode: the tab's own
-    /// session connection (opened lazily, kept open so session state persists), which also lets
-    /// other tabs run concurrently. Multisession mode: a fresh session per statement. The panel
-    /// fills with one sheet per statement (data grids / one-row status sheets) as they stream in;
-    /// the panel opens on the first. The UI stays responsive during the query.
-    fn execute(&mut self, mode: RunMode) {
-        if !self.is_sql_tab() || self.tab_busy() {
-            return; // not a SQL tab, or a process is already running on it (search/query blocks the launch)
-        }
-        let idx = self.active_tab;
-        if self.conn_params.is_none() {
-            self.error_modal = Some("Not connected. Connect to a database first.".to_owned());
-            return;
-        }
-        // run the selection if there is one, otherwise the whole tab (carry the selection's base
-        // line so per-statement source lines map back to the right editor line)
-        let (sql, base_line) = match self.editor_selection_lined() {
-            Some((s, l)) => (s, l),
-            None => (
-                self.cur_mut()
-                    .and_then(|t| t.full_sql())
-                    .unwrap_or_default(),
-                0,
-            ),
-        };
-        if sql.trim().is_empty() {
-            return;
-        }
-        self.clear_grid_selection();
-        // (statement, 1-based DOC line) — split line is within the executed text; offset by the base
-        let statements: Vec<(String, usize)> = connections::split_statements_lines(&sql)
-            .into_iter()
-            .map(|(s, l)| (s, base_line + l))
-            .collect();
-        self.launch_run(idx, statements, None, mode);
-    }
-
-    /// Start a run (Execute, or a Refresh of sheet `refresh_idx`) on tab `idx`. A PARKED lazy
-    /// stream of the previous run must go first. A session-mode stream still holds this tab's
-    /// session connection — close it and defer the run until the connection returns via `Done`,
-    /// so the new run reuses the same session. Multisession streams park on their OWN connections
-    /// — close them all and start at once (the tab session was never touched).
-    fn launch_run(
-        &mut self,
-        idx: usize,
-        statements: Vec<(String, usize)>,
-        refresh_idx: Option<usize>,
-        mode: RunMode,
-    ) {
-        let t = &mut self.tabs[idx];
-        let parked = !t.streams.is_empty();
-        if parked && t.exec_mode == RunMode::Session {
-            t.pending_exec = Some((statements, refresh_idx, mode));
-            t.running = true; // mark busy NOW so a second launch can't race in before Done
-            self.close_lazy_stream(idx);
-        } else {
-            if parked {
-                self.close_lazy_stream(idx);
-            }
-            self.spawn_exec(idx, statements, refresh_idx, mode);
-        }
-    }
-
-    /// Launch the background worker for `statements` on tab `idx`, in `mode`: the session worker
-    /// reuses the tab's session connection; the multisession worker gives every statement its own.
-    /// Either way the result stream lands on `exec_rx`, and each parked lazy stream registers its
-    /// own command channel via `LazyBegin` (`Tab::streams`). `refresh_idx` replaces that sheet in
-    /// place (Refresh) instead of clearing the whole panel.
-    fn spawn_exec(
-        &mut self,
-        idx: usize,
-        statements: Vec<(String, usize)>,
-        refresh_idx: Option<usize>,
-        mode: RunMode,
-    ) {
-        let Some(params) = self.conn_params.clone() else {
-            return;
-        };
-        // first page = the measured on-screen capacity (the panel auto-sizes to fit
-        // DEFAULT_RESULT_ROWS, so this lands exactly); the default on the very first run.
-        let lvr = self.tabs[idx].last_visible_rows;
-        let first_page = if lvr > 0 { lvr } else { DEFAULT_RESULT_ROWS };
-        self.tabs[idx].fetch_page = first_page; // freeze the incremental-fetch page size for this run
-        let stmt_count = statements.len(); // for the per-statement spinner placeholder tabs
-        let (tx, rx) = std::sync::mpsc::channel();
-        let existing = {
-            let t = &mut self.tabs[idx];
-            if refresh_idx.is_none() {
-                t.clear_panel(); // Run clears all result sheets (#9)
-                t.search_hl.clear();
-            }
-            t.reset_run_status(); // a fresh run resets the Stop escalation + placeholders
-            t.running = true;
-            t.run_timing = true; // the initial run is in flight (editor spinner + live timer)
-            t.run_stmt_count = stmt_count;
-            // entity label per statement now, so a pending tab shows its name immediately (not "Result")
-            t.run_labels = statements
-                .iter()
-                .map(|(s, _)| crate::sqlentity::key_entity(s))
-                .collect();
-            t.proc_status = None; // run state lives on the tabs now, not the status bar
-            t.exec_start = Some(std::time::Instant::now());
-            t.refresh_idx = refresh_idx;
-            if let Some(ri) = refresh_idx
-                && let Some(ResultTab::Data(rs)) = t.panel.get_mut(ri)
-            {
-                rs.fetching = true; // a Refresh re-runs the spinner + live timer on that result tab
-            }
-            t.exec_rx = Some(rx);
-            // a previous run's streams should already be closed by its launch path; belt and braces
-            for ctl in t.streams.drain(..) {
-                ctl.close();
-            }
-            t.last_fetch = Some(std::time::Instant::now());
-            t.exec_mode = mode;
-            t.exec_cancel = None; // the worker re-arms Stop per statement via `Ready`
-            t.backend_pid = 0;
-            // the multisession worker never touches the tab's session — leave it parked with the tab
-            if mode == RunMode::Session {
-                t.client.take()
-            } else {
-                None
-            }
-        };
-        match mode {
-            RunMode::Session => std::thread::spawn(move || {
-                connections::run_statements_worker(existing, params, statements, tx, first_page)
-            }),
-            RunMode::Multi => std::thread::spawn(move || {
-                connections::run_statements_multisession(params, statements, tx, first_page)
-            }),
-        };
-    }
-
-    /// Tell every live lazy stream of tab `idx` to close (new run / refresh / panel close /
-    /// disconnect / idle timeout): trip each stream's lightning flag (a fetch pumping right now
-    /// pauses promptly instead of finishing a whole 100 MB pull) and send `Close` — the owning
-    /// WORKER ends its stream via the cancel ladder (`end_copy_early` — it owns the CancelRequest,
-    /// so a stray signal can never outlive the stream and hit the session's next query). The old
-    /// streams are dead → their grids are no longer lazy targets (so a later stream's LazyRows
-    /// can't be misrouted). A grid cut off before EOF goes `stale` (fetch buttons stay live →
-    /// modal → inert); one already at EOF stays inert. See `disarm_lazy_grids`.
-    fn close_lazy_stream(&mut self, idx: usize) {
-        let Some(t) = self.tabs.get_mut(idx) else {
-            return;
-        };
-        for ctl in t.streams.drain(..) {
-            ctl.close();
-        }
-        t.last_fetch = None;
-        disarm_lazy_grids(&mut t.panel);
-    }
-
-    /// Refresh ONLY the active result sheet: re-run the single statement that produced it on the
-    /// tab's session connection, replacing that grid in place (other sheets untouched). No-op on a
-    /// non-data sheet or while a query is already running on the tab.
-    fn refresh_current_result(&mut self) {
-        let idx = self.active_tab;
-        let Some(t) = self.tabs.get(idx) else { return };
-        if t.running {
-            return; // a query / fetch is actively churning on this tab
-        }
-        let ri = t.panel_active.min(t.panel.len().saturating_sub(1));
-        let Some(ResultTab::Data(rs)) = t.panel.get(ri) else {
-            return;
-        };
-        let sql = rs.sql.clone();
-        if sql.trim().is_empty() {
-            return; // a status/table/findings sheet isn't refreshed
-        }
-        if self.conn_params.is_none() {
-            self.error_modal = Some("Not connected. Connect to a database first.".to_owned());
-            return;
-        }
-        self.clear_grid_selection();
-        // blank the sheet into its "running" look at once: rows out → the activity pill + a ticking
-        // timer show immediately, instead of the stale grid sitting frozen until the new data lands
-        if let Some(ResultTab::Data(rs)) = self.tabs[idx].panel.get_mut(ri) {
-            rs.rows.clear();
-            rs.view.clear();
-            rs.view_dirty = false;
-            rs.sort.clear();
-            rs.truncated = false;
-            rs.stale = false;
-            rs.lazy = false;
-            rs.more = false;
-            rs.fetching = true; // result-tab spinner + the "first page loading" timer mode
-            rs.load_elapsed = None;
-            rs.fetch_elapsed = std::time::Duration::ZERO;
-            rs.err = false;
-        }
-        let statements = vec![(sql, 0usize)];
-        // the refresh re-runs in the mode that produced the grid (`exec_mode`)
-        let mode = self.tabs[idx].exec_mode;
-        self.launch_run(idx, statements, Some(ri), mode);
-    }
-
-    /// "Fetch next page": ask the live lazy stream for one more screenful of rows. Uses the page
-    /// size frozen at run time (`fetch_page`), NOT the live panel capacity — so every incremental fetch
-    /// pulls exactly as many rows as the first page did, even after a panel resize.
-    fn fetch_more(&mut self) {
-        let page = self.cur().map_or(1, |t| t.fetch_page).max(1);
-        self.send_fetch(connections::FetchCmd::More(page));
-    }
-
-    /// "Fetch to end": pull rows until the end OR the +100 MB pause (the model's bounded "fetch all").
-    fn fetch_all(&mut self) {
-        self.send_fetch(connections::FetchCmd::All);
-    }
-
-    /// Send a fetch command to the active tab's ACTIVE sheet's live lazy stream — with several
-    /// parked streams (multisession) the command must reach the grid the user is looking at.
-    fn send_fetch(&mut self, cmd: connections::FetchCmd) {
-        let a = self.active_tab;
-        let target = self
-            .tabs
-            .get(a)
-            .and_then(|t| t.cur_data())
-            .filter(|rs| rs.lazy);
-        if let Some(stream) = target.map(|rs| rs.stream) {
-            self.send_fetch_to(a, stream, cmd);
-        }
-    }
-
-    /// Send a fetch command to tab `a`'s live lazy stream `stream` (each parked stream has its own
-    /// worker channel) and arm the churn flags so the drain loop polls the worker and the Stop
-    /// button becomes a pause. A no-op when that stream has already ended.
-    fn send_fetch_to(&mut self, a: usize, stream: u32, cmd: connections::FetchCmd) {
-        let now = std::time::Instant::now();
-        let Some(t) = self.tabs.get_mut(a) else {
-            return;
-        };
-        let sent = t
-            .streams
-            .iter()
-            .find(|c| c.stream == stream)
-            .is_some_and(|c| c.cmd.send(cmd).is_ok());
-        if !sent {
-            return; // no live handle for that grid (its stream already ended)
-        }
-        t.running = true;
-        t.stop_requested = false; // an incremental fetch starts fresh — a Stop now pauses it
-        t.last_fetch = Some(now);
-        if let Some(rs) = lazy_grid_by_stream(&mut t.panel, stream) {
-            rs.fetching = true;
-            rs.fetch_started = Some(now); // time this fetch (folded into fetch_elapsed at settle)
-        }
+            .is_some_and(|t| t.is_editor() && matches!(t.doc, TabDoc::Ready(_)))
     }
 
     /// The current index of the tab with stable id `id` (it moves as tabs close / reorder).
     fn tab_index(&self, id: u64) -> Option<usize> {
         self.tabs.iter().position(|t| t.id == id)
-    }
-
-    /// "Lightning": pause an in-flight "fetch to end" — the stream stays open; a later fetch resumes it.
-    fn pause_fetch(&mut self) {
-        if let Some(t) = self.tabs.get(self.active_tab) {
-            for ctl in &t.streams {
-                ctl.pause();
-            }
-        }
     }
 
     fn new_tab(&mut self) {
@@ -1689,42 +1132,6 @@ impl JustQueryApp {
         self.active_tab = self.tabs.len() - 1;
     }
 
-    /// Status-bar connection chip: "login@connection" as a clickable pill. `ok` while connected,
-    /// `danger` if the connection dropped. Click → open the active connection's settings tab (which
-    /// carries the live Session block). Renders nothing when never connected or deliberately
-    /// disconnected (the caller owns the separator and decides whether to call this at all).
-    fn conn_chip(&mut self, ui: &mut egui::Ui, sz: f32) {
-        let color = if self.connected {
-            p().ok // identity reads green while the session is live (Design Delta v2.1 §5)
-        } else if self.conn_lost.is_some() {
-            p().danger
-        } else {
-            return;
-        };
-        if self.active_label.is_empty() {
-            return;
-        }
-        let tip = format!("{} — open connection", self.active_label);
-        let resp = crate::widgets::chip_button(ui, &self.active_label, color, sz);
-        if resp.on_hover_text(&tip).clicked() {
-            self.open_active_conn_tab();
-        }
-    }
-
-    /// Status-bar `scan` chip: a clickable "scan" label coloured by the collector's lifecycle
-    /// (green active/asleep, red stopped). Click → open the Scan tab. Shown only while
-    /// connected (no live collector to report otherwise); the caller owns the leading separator.
-    fn scan_chip(&mut self, ui: &mut egui::Ui, sz: f32) {
-        if !self.connected {
-            return;
-        }
-        let (_, _, color, tip) = crate::meta_manager_modal::scan_state(&self.collector_status);
-        let resp = crate::widgets::chip_button(ui, "scan", color, sz);
-        if resp.on_hover_text(tip).clicked() {
-            self.open_scan();
-        }
-    }
-
     fn request_close_tab(&mut self, i: usize) {
         if self.tab_unsaved(i) {
             self.confirm = Some(ConfirmAction::CloseTab(self.tabs[i].id));
@@ -1747,11 +1154,13 @@ impl JustQueryApp {
         if let Some(cancel) = self.tabs[i].exec_cancel.take() {
             connections::spawn_cancel(cancel);
         }
-        // close every parked stream BEFORE the tab (and its command senders) is dropped: an
-        // in-flight fetch — esp. a budget-less Rest — would otherwise keep transferring its tail in
-        // the background until EOF
+        // ABANDON every parked stream BEFORE the tab (and its command senders) is dropped: the
+        // worker drops stream + session at once — no cancel, no drain. A plain Close would cancel
+        // and read the tail to its end first, and a backend parked in ClientWrite (or a cancel
+        // lost on the way, e.g. through a pooler) could keep that session alive for minutes
+        // after the tab was gone; dropping the socket ends it at once.
         for ctl in &self.tabs[i].streams {
-            ctl.close();
+            ctl.abandon();
         }
         self.tabs.remove(i);
         if self.tabs.is_empty() {
@@ -1793,6 +1202,13 @@ impl eframe::App for JustQueryApp {
 
         // custom kinetic (momentum) scrolling for the trackpad — see `kinetic`
         self.kinetic.filter_input(ctx, raw_input);
+        // mouse-wheel notches over the editor / grid: whole rows per click, no egui smoothing
+        vscroll::intercept_notches(
+            ctx,
+            raw_input,
+            self.last_pointer,
+            self.settings.editor.wheel_lines as f32,
+        );
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -1836,6 +1252,9 @@ impl JustQueryApp {
         // frame and rebuilds Fonts — atlas AND all glyph UVs — wholesale (epaint
         // `Fonts::begin_pass`). Any galley we cached before this point now points into the
         // discarded atlas and renders as garbage, so this is the one correct moment to drop them.
+        if self.egui_ctx.is_none() {
+            self.egui_ctx = Some(ctx.clone());
+        }
         let cur_theme = theme::current_theme();
         if cur_theme != self.painted_theme {
             self.painted_theme = cur_theme;
@@ -1846,14 +1265,10 @@ impl JustQueryApp {
         startup::reveal_after_warmup(ctx, &mut self.startup_frame);
 
         // keep the OS window title (taskbar / alt-tab) on the active tab's name
-        let title = self.cur().map(|t| t.title.clone()).unwrap_or_default();
+        let title = self.cur().map_or("", |t| t.title.as_str());
         if title != self.window_title {
-            self.window_title = title.clone();
-            let shown = if title.is_empty() {
-                "JustQuery".to_owned()
-            } else {
-                title
-            };
+            let shown = if title.is_empty() { "JustQuery" } else { title }.to_owned();
+            self.window_title = title.to_owned();
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(shown));
         }
 
@@ -1898,34 +1313,11 @@ impl JustQueryApp {
         self.poll_loading(ctx);
         self.poll_procs(ctx);
 
-        // idle timeout for live lazy streams: a parked stream holds a server snapshot + ACCESS SHARE
-        // locks the whole time, and the backend is "active" (no server timeout reaps it) — so WE
-        // cancel it after LAZY_IDLE_SECS of no fetch, keeping the connections of the still-open
-        // streams (each park is closed by its own worker's ladder). The grid freezes on what was
-        // already fetched; the fetch buttons go inert.
-        let idle: Vec<usize> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| {
-                !t.streams.is_empty()
-                    && !t.running
-                    && t.last_fetch.is_some_and(|l| {
-                        l.elapsed() >= std::time::Duration::from_secs(LAZY_IDLE_SECS)
-                    })
-            })
-            .map(|(i, _)| i)
-            .collect();
-        for i in idle {
-            // close_lazy_stream disarms the tab's grids — a live stream cut off here goes `stale`, so
-            // its fetch buttons stay live as an affordance (click → modal) instead of a status message.
-            self.close_lazy_stream(i);
-        }
-
+        self.close_idle_streams();
         self.poll_exec(ctx);
 
         // poll in-flight metadata loads (the object tree + each metadata tab's columns)
-        self.poll_metadata(ctx);
+        self.poll_metadata();
 
         // the control connection's liveness: a lost server turns the identity chip red
         if let Some(Ok(crate::control::ControlMsg::Lost(reason))) =
@@ -1952,27 +1344,7 @@ impl JustQueryApp {
             }
         }
 
-        // poll an in-flight main connection (background thread) → live client or an error modal
-        if let Some(rx) = &self.connect_rx {
-            match rx.try_recv() {
-                Ok(Ok((client, pid, ssl))) => {
-                    self.connect_rx = None;
-                    self.finish_main_connect(ctx, client, pid, ssl);
-                }
-                Ok(Err(msg)) => {
-                    self.connect_rx = None;
-                    self.fail_main_connect(msg);
-                }
-                // ~10 Hz poll while waiting (a bare request_repaint would pin max FPS)
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    request_poll(ctx);
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.connect_rx = None;
-                    self.fail_main_connect("Connection thread stopped unexpectedly.".to_owned());
-                }
-            }
-        }
+        self.poll_connect(ctx);
 
         self.main_screen(ui);
 
@@ -1991,300 +1363,13 @@ impl JustQueryApp {
     }
 }
 
-impl JustQueryApp {
-    /// Drain each tab's in-flight query channel (tabs run concurrently on their own session
-    /// connections): stream data grids / status sheets into the panel, run the Stop escalation,
-    /// and on `Done` reclaim and KEEP the tab's session connection for reuse.
-    /// The active sheet is never moved programmatically mid-run (no focus/scroll steal) — except
-    /// by a fresh Run, which starts on its first sheet.
-    fn poll_exec(&mut self, ctx: &egui::Context) {
-        for i in 0..self.tabs.len() {
-            if self.tabs[i].exec_rx.is_none() {
-                continue;
-            }
-            let mut incoming = Vec::new();
-            let mut ready: Option<(postgres::CancelToken, i32)> = None;
-            let mut done: Option<Option<postgres::Client>> = None;
-            // a multisession run's channel ended with every worker gone but no BatchDone seen
-            // (the coordinator itself died) — force the settle below so the tab can't hang busy
-            let mut multi_channel_gone = false;
-            if let Some(rx) = &self.tabs[i].exec_rx {
-                let multi = self.tabs[i].exec_mode == RunMode::Multi;
-                loop {
-                    match rx.try_recv() {
-                        Ok(connections::ExecMsg::Done(c)) => {
-                            done = Some(c.map(|b| *b));
-                            break;
-                        }
-                        Ok(connections::ExecMsg::Ready { cancel, pid }) => {
-                            ready = Some((cancel, pid))
-                        }
-                        Ok(m) => incoming.push(m),
-                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                            // A multisession run never sends `Done`: the channel ends once every
-                            // worker thread has finished (all grids landed / closed) — often in
-                            // the SAME drain pass as `BatchDone` (a fast-failing batch parks no
-                            // stream to hold the channel open). Fabricating Done(None) here would
-                            // run the session-run cleanup and DROP the tab's parked session —
-                            // the BatchDone settle check below owns this mode's cleanup instead.
-                            if multi {
-                                multi_channel_gone = true;
-                                break;
-                            }
-                            done = Some(None);
-                            break;
-                        }
-                    }
-                }
-            }
-            let mut warn_budget: Option<u32> = None; // a fetch-to-end hit its 100 MB budget → warn below (the stream)
-            let mut abandoned = false; // force-stop timed out → the session was just abandoned
-            let t = &mut self.tabs[i];
-            if let Some((tok, pid)) = ready {
-                t.exec_cancel = Some(tok);
-                t.backend_pid = pid;
-            }
-            // Stop escalation while the cancel hasn't bitten yet: auto-refire the CancelRequest
-            // once a second for the first 5 s (lost-packet insurance; nervous re-clicks add their
-            // own shots) — after that the user's next Stop click offers force-terminate instead.
-            if t.running && t.stop_requested && t.force_stop_at.is_none() {
-                if let (Some(s0), Some(tok)) = (t.stop_since, t.exec_cancel.clone()) {
-                    let due = t
-                        .last_cancel_shot
-                        .is_none_or(|l| l.elapsed() >= std::time::Duration::from_secs(1));
-                    if s0.elapsed() < std::time::Duration::from_secs(5) && due {
-                        t.last_cancel_shot = Some(std::time::Instant::now());
-                        connections::spawn_cancel(tok);
-                    }
-                }
-                request_poll(ctx); // keep ticking while the cancellation is pending
-            }
-            // force-stop confirmed but the worker still hasn't settled → the terminate didn't bite
-            // either (a backend stuck in un-interruptible I/O): abandon the session so the tab is
-            // freed. The zombie worker thread parks on its dead read and evaporates with the socket.
-            if t.running
-                && t.force_stop_at
-                    .is_some_and(|f| f.elapsed() >= std::time::Duration::from_secs(3))
-            {
-                t.reset_session();
-                abandoned = true;
-            }
-            let t = &mut self.tabs[i];
-            for m in incoming {
-                match m {
-                    connections::ExecMsg::Result(mut rs) => {
-                        let elapsed = t.exec_start.map(|s| s.elapsed());
-                        rs.load_elapsed = t.rebase_refresh_elapsed(elapsed);
-                        // the label is already set by the worker (Select_1, …)
-                        t.land_result(rs);
-                    }
-                    connections::ExecMsg::Status {
-                        ok,
-                        label,
-                        line,
-                        text,
-                    } => {
-                        // a user Stop during execution → a clean "Query cancelled" message.
-                        // `stop_requested` is set only by a Stop while executing and cleared on the
-                        // execution→fetch transition, so an error with it set IS the cancel.
-                        let cancelled = !ok && t.stop_requested;
-                        let msg = if cancelled {
-                            "Query cancelled".to_owned()
-                        } else {
-                            text
-                        };
-                        let mut rs = ResultSet::status(ok, &label, line, &msg);
-                        rs.load_elapsed =
-                            t.rebase_refresh_elapsed(t.exec_start.map(|s| s.elapsed()));
-                        // a Refresh that ends in an error / a command note replaces the refreshed
-                        // sheet in place, exactly like a data result does
-                        t.land_result(rs);
-                    }
-                    // ---- a parked lazy stream (COPY): the session run's last SELECT, or each
-                    // statement's own stream in a multisession run ----
-                    connections::ExecMsg::LazyBegin {
-                        stream,
-                        cols,
-                        sql,
-                        label,
-                        cmd,
-                        stop,
-                    } => {
-                        let mut rs = ResultSet::new(cols, Vec::new());
-                        rs.lazy = true;
-                        rs.more = true;
-                        rs.fetching = true; // the first screenful is loading
-                        rs.sql = sql;
-                        rs.title = label;
-                        rs.stream = stream;
-                        // register the stream's handle (a same-id leftover from a replaced run
-                        // goes first — belt and braces, the launch path closes old streams)
-                        t.streams.retain(|c| c.stream != stream);
-                        t.streams.push(StreamCtl { stream, cmd, stop });
-                        t.land_result(rs);
-                    }
-                    connections::ExecMsg::LazyRows { stream, rows } => {
-                        if let Some(rs) = lazy_grid_by_stream(&mut t.panel, stream) {
-                            let was_empty = rs.rows.is_empty();
-                            rs.rows.extend(rows);
-                            if was_empty && !rs.rows.is_empty() {
-                                // first data arrived — size columns to content (header-only was narrow)
-                                rs.gm.widths = grid_widths(&rs.gm.columns, &rs.rows);
-                            }
-                            // an incremental fetch stops guaranteeing the sort: drop the markers but keep the
-                            // already-shown order (the kept `view` permutation), and let the new rows
-                            // fall in at the end in natural order (`data_row` is identity past `view`).
-                            rs.sort.clear();
-                        }
-                    }
-                    connections::ExecMsg::LazyMore { stream, budget_hit } => {
-                        let elapsed = t.rebase_refresh_elapsed(t.exec_start.map(|s| s.elapsed()));
-                        if let Some(rs) = lazy_grid_by_stream(&mut t.panel, stream) {
-                            rs.fetching = false;
-                            if rs.load_elapsed.is_none() {
-                                rs.load_elapsed = elapsed; // first page → this sheet's cumulative load time
-                            }
-                            if let Some(fd) = rs.fetch_started.take().map(|s| s.elapsed()) {
-                                rs.fetch_elapsed += fd; // an incremental fetch of THIS sheet settled → its time
-                            }
-                        }
-                        // parked — unless ANOTHER grid's fetch is still in flight (multisession)
-                        t.running = panel_fetching(&t.panel);
-                        t.stop_requested = false; // execution over → a later fetch-phase Stop is a pause, not a cancel
-                        if t.exec_mode == RunMode::Session && t.run_timing {
-                            t.run_timing = false; // the single stream's first page in → the run is "done"
-                        }
-                        if budget_hit {
-                            warn_budget = Some(stream); // → the Continue/Cancel warning once `t` is released
-                        }
-                    }
-                    connections::ExecMsg::LazyEnd { stream, error } => {
-                        let elapsed = t.rebase_refresh_elapsed(t.exec_start.map(|s| s.elapsed()));
-                        // a user Stop during execution → cancel. `stop_requested` is set only by a Stop
-                        // while the query is executing and cleared at the execution→fetch transition, so
-                        // an error arriving with it set IS the cancel (the read error's text is unreliable
-                        // — it may not mention "cancel")
-                        let cancelled = t.stop_requested && error.is_some();
-                        if cancelled {
-                            // replace the partial/empty lazy grid with a red "Query cancelled" error
-                            let lazy_idx = t
-                                .panel
-                                .iter()
-                                .position(|s| matches!(s, ResultTab::Data(rs) if rs.lazy && rs.stream == stream));
-                            if let Some(idx) = lazy_idx {
-                                let label = match &t.panel[idx] {
-                                    ResultTab::Data(rs) => rs.title.clone(),
-                                    _ => String::new(),
-                                };
-                                let mut err_sheet =
-                                    ResultSet::status(false, &label, 0, "Query cancelled");
-                                err_sheet.load_elapsed = elapsed;
-                                t.panel[idx] = ResultTab::Data(err_sheet);
-                            }
-                        } else if let Some(rs) = lazy_grid_by_stream(&mut t.panel, stream) {
-                            rs.fetching = false;
-                            rs.more = false;
-                            rs.lazy = false; // ended → no longer a lazy target / fetch buttons off
-                            if rs.load_elapsed.is_none() {
-                                rs.load_elapsed = elapsed;
-                            }
-                            if let Some(fd) = rs.fetch_started.take().map(|s| s.elapsed()) {
-                                rs.fetch_elapsed += fd; // an incremental fetch of THIS sheet settled → its time
-                            }
-                            if error.is_some() {
-                                // a genuine stream error → keep the partial rows, flag partial (`…`), and
-                                // mark `stale`: more rows are on the server but this dead stream can't pull
-                                // them, so the fetch buttons stay live (click → modal). A clean EOF (error
-                                // None) leaves stale false → the buttons go inert (everything was fetched).
-                                rs.truncated = true;
-                                rs.stale = true;
-                            }
-                        }
-                        // the stream is gone → its handle too (fetch buttons can't reach it anymore)
-                        t.streams.retain(|c| c.stream != stream);
-                        t.running = panel_fetching(&t.panel);
-                        t.stop_requested = false; // run/fetch ended → flag consumed
-                        if t.run_timing {
-                            t.run_timing = false;
-                        }
-                    }
-                    // multisession: the sequential start phase is over — later LazyMore/LazyEnd can
-                    // only come from parked streams' fetches now
-                    connections::ExecMsg::BatchDone => {
-                        t.batch_done = true;
-                        t.running = panel_fetching(&t.panel);
-                        t.stop_requested = false;
-                        if t.run_timing {
-                            t.run_timing = false;
-                        }
-                    }
-                    // drained into `ready`/`done` before the loop — never seen here
-                    connections::ExecMsg::Ready { .. } | connections::ExecMsg::Done(_) => {}
-                }
-            }
-            // multisession: with the start phase over and no parked stream left, nothing more can
-            // arrive — settle the tab now (the session run settles on `Done` below instead).
-            // `multi_channel_gone` covers a coordinator that died before its BatchDone.
-            if multi_channel_gone {
-                t.batch_done = true;
-            }
-            let multi_settled = multisession_settled(t);
-            let finished = done.is_some() || multi_settled;
-            match done {
-                Some(client) => {
-                    if t.run_timing {
-                        t.run_timing = false; // a buffered run (no lazy park) finishes here
-                    }
-                    // reclaim & keep the session connection (None if it failed) — unless a
-                    // force-stop terminated it: the returned client is then a dead socket
-                    t.client = if t.force_stop_at.is_some() {
-                        None
-                    } else {
-                        client
-                    };
-                    // the worker is gone → no lazy grid can still be live (one still `lazy` here
-                    // was cut off before EOF → `stale`; see disarm_lazy_grids)
-                    t.end_run();
-                }
-                // churning → poll at ~10 Hz; a parked lazy stream → a slow tick to check the idle timeout
-                None => {
-                    if t.running {
-                        request_poll(ctx);
-                    } else {
-                        ctx.request_repaint_after(std::time::Duration::from_millis(1000));
-                    }
-                }
-            }
-            // a fetch-to-end paused at its 100 MB raw-data budget — warn (PL/SQL Developer style):
-            // Continue = fetch to the very end with no budget; Cancel = stay parked, buttons armed
-            if let Some(stream) = warn_budget {
-                // a prompt already up wins; this stream then simply stays parked, buttons armed
-                if self.confirm.is_none() {
-                    self.confirm = Some(ConfirmAction::FetchRest(self.tabs[i].id, stream));
-                }
-            }
-            if abandoned {
-                self.error_modal = Some(
-                    "The query did not respond to cancellation or termination — the tab's session \
-                     was abandoned. The next run opens a fresh connection."
-                        .to_owned(),
-                );
-            }
-            // a run deferred while a lazy stream was closing fires now, reusing the returned connection
-            if finished && let Some((statements, ri, mode)) = self.tabs[i].pending_exec.take() {
-                self.spawn_exec(i, statements, ri, mode);
-            }
-        }
-    }
-}
-
 // ============================================================
 // Main screen
 // ============================================================
 impl JustQueryApp {
     fn main_screen(&mut self, ui: &mut egui::Ui) {
         let ctx = &ui.ctx().clone();
+        self.sync_theme(ctx); // a saved Appearance section lands in egui here
         self.handle_shortcuts(ctx);
         // full-width chrome first (the caption row hosts the toolbar; status on the bottom)…
         self.titlebar(ui, ctx);
@@ -2298,6 +1383,7 @@ impl JustQueryApp {
         // Only one of these renders per frame (each early-returns unless it owns the dock).
         self.database_manager_panel(ui);
         self.metadata_manager_panel(ui);
+        self.settings_manager_panel(ui);
         self.tabbar(ui);
         // 4px spacer below the editor tabs (air under the flat pill)
         crate::widgets::vgap(ui, "gap_below_tabs");
@@ -2391,7 +1477,20 @@ impl JustQueryApp {
                 theme::AppTheme::Dark
             };
             theme::set_theme(ctx, next);
-            save_theme(next);
+            let before = self.settings.appearance.clone();
+            self.settings.set_app_theme(next);
+            let _ = self.settings.save(); // best effort: the shortcut shrugs a write error off
+                                          // an open Appearance tab whose draft was untouched follows the shortcut — otherwise it
+                                          // would light `*` with the OLD theme and its Save would flip the switch back
+            let after = self.settings.appearance.clone();
+            for t in &mut self.tabs {
+                if let (TabKind::Settings(settings::Section::Appearance), Some(d)) =
+                    (&t.kind, &mut t.settings_draft)
+                    && d.appearance == before
+                {
+                    d.appearance = after.clone();
+                }
+            }
         }
         // Ctrl+Z / Ctrl+Shift+Z (and Ctrl+Y) — undo/redo of the active tab. SQL → the document
         // editor. A connection page → the WHOLE form (one step per field edit session, not
@@ -2415,1099 +1514,6 @@ impl JustQueryApp {
         }
     }
 
-    /// The toolbar Run verb (Execute / F8) for the active tab: SQL → execute the selection or the
-    /// whole tab (always the session run — the separate-sessions action lives on the Run plaque);
-    /// Scan → enable the stopped scanner; a connection page → connect with the form's current
-    /// values. `execute` guards busy/not-connected itself.
-    fn run_verb(&mut self) {
-        if self.is_sql_tab() {
-            self.execute(RunMode::Session);
-        } else if self.is_scan_tab() && self.connected && self.collector_status.stopped {
-            self.set_collector_enabled(true);
-        } else if self.is_connection_tab() {
-            self.connect_from_page();
-        }
-    }
-
-    /// True when the active tab's Stop escalation window is over: the query has ignored the 5 s
-    /// of auto-refired cancels — the next Stop click offers force-terminate instead.
-    fn stop_stalled(&self) -> bool {
-        self.cur().is_some_and(|t| {
-            t.running
-                && t.stop_requested
-                && t.force_stop_at.is_none()
-                && t.stop_since
-                    .is_some_and(|s| s.elapsed() >= std::time::Duration::from_secs(5))
-        })
-    }
-
-    /// The toolbar Stop verb (F7) — a PER-TAB verb like every toolbar verb: on an editor tab it
-    /// pauses a live lazy fetch, cancels that tab's running query (escalating to the force-stop
-    /// offer once 5 s of cancels went unanswered) or stops its background process; on the Scan tab
-    /// it disables the scanner; on the ACTIVE connection's page it disconnects (with the busy
-    /// guard; never silently). With nothing to stop on the active tab it does nothing. Mirrors the
-    /// dispatch of the toolbar Stop button (see `editor_action_group`).
-    fn stop_verb(&mut self) {
-        let active_running = self.cur().is_some_and(|t| t.running);
-        let bg_proc = self.cur().is_some_and(|t| t.proc.is_some());
-        if active_running || bg_proc {
-            let run_timing = self.cur().is_some_and(|t| t.run_timing);
-            let lazy_fetching = self.cur().is_some_and(|t| panel_lazy_fetching(&t.panel));
-            if active_running && !run_timing && lazy_fetching {
-                self.pause_fetch();
-            } else if active_running {
-                if self.stop_stalled() {
-                    self.confirm = self.cur().map(|t| ConfirmAction::ForceStop(t.id));
-                } else {
-                    self.cancel_running_query();
-                }
-            } else {
-                self.stop_active_proc();
-            }
-        } else if self.is_scan_tab() && self.connected && !self.collector_status.stopped {
-            self.set_collector_enabled(false);
-        } else if self.conn_page_is_active() {
-            self.request_disconnect();
-        }
-    }
-
-    /// Icon toolbar (below the caption): a STATIC strip — global quick actions (file ops, connect,
-    /// the manager toggles) PLUS the editor/process action group, all merged into one band. The
-    /// layout never changes from tab to tab: every icon keeps its slot, and what changes is only
-    /// whether each is live or dimmed (by the active tab's kind and state). See
-    /// [`editor_action_group`]. (Connection / About / Scan / Meta tabs add nothing here — their
-    /// actions live on the tabs themselves.)
-    fn icon_toolbar(&mut self, ui: &mut egui::Ui) {
-        // renders INTO the caption row's clipped strip (see `titlebar`) — no panel of its own
-        ui.horizontal_centered(|ui| {
-            // one uniform gap between icons (and the air around the `|` divider) — as in the sub-toolbars
-            ui.spacing_mut().item_spacing.x = ICON_GAP;
-            // ── 1. File actions ────────────────────────────────────────────────
-            if qbtn(ui, ic::NEW, "New tab").clicked() {
-                self.new_tab();
-            }
-            if qbtn(ui, ic::OPEN, "Open").clicked() {
-                self.open_file();
-            }
-            // Save — file (SQL), the connection store, or the staged scan settings (Apply),
-            // by tab kind. Dimmed when there's nothing pending.
-            if self.can_save() {
-                let tip = if self.is_connection_tab() {
-                    "Save connection (Ctrl+S)"
-                } else if self.is_scan_tab() {
-                    "Apply scan settings (Ctrl+S)"
-                } else {
-                    "Save (Ctrl+S)"
-                };
-                if qbtn(ui, ic::SAVE, tip).clicked() {
-                    self.save_active();
-                }
-            } else {
-                qbtn_off(ui, ic::SAVE, "Nothing to save");
-            }
-            // Save As — a new file (SQL), or Export the connection to a `.conn` file.
-            if self.can_save_as() {
-                let tip = if self.is_connection_tab() {
-                    "Export connection…"
-                } else {
-                    "Save As… (Ctrl+Shift+S)"
-                };
-                if qbtn(ui, icons::SAVE_AS, tip).clicked() {
-                    self.save_active_as();
-                }
-            } else {
-                qbtn_off(ui, icons::SAVE_AS, "Save As (SQL / connection tab)");
-            }
-            // ── 2. Manager toggles ─────────────────────────────────────────────
-            // Left-dock toggles. Only one manager shows at a time; clicking the active one
-            // closes the dock.
-            toolbar_divider(ui);
-            let db_on = self.left_panel == Some(LeftPanel::Database);
-            if qbtn_toggle(ui, ic::MANAGER, db_on, "Connection Manager").clicked() {
-                self.left_panel = if db_on {
-                    None
-                } else {
-                    Some(LeftPanel::Database)
-                };
-            }
-            let meta_on = self.left_panel == Some(LeftPanel::Metadata);
-            if qbtn_toggle(ui, ic::META, meta_on, "Metadata Manager").clicked() {
-                self.left_panel = if meta_on {
-                    None
-                } else {
-                    Some(LeftPanel::Metadata)
-                };
-            }
-            // ── 3. Editor / process actions ────────────────────────────────────
-            // The editor/process action group. The toolbar is STATIC: every icon keeps its
-            // place in every tab — what changes from tab to tab is only whether it is live
-            // or dimmed, never whether it is drawn. So the layout never jumps as you switch
-            // tabs. See `editor_action_group` for the per-button logic.
-            toolbar_divider(ui);
-            self.editor_action_group(ui);
-        });
-    }
-
-    fn tabbar(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::top("tabs")
-            // bottom margin 0: the active-tab underline sits flush against the editor sheet
-            .frame(
-                egui::Frame::new()
-                    .fill(p().panel2)
-                    .inner_margin(egui::Margin {
-                        // under the dock the left edge = 0 (its right gutter is the seam); with no dock — the full gutter
-                        left: self.dock_left(),
-                        right: CHROME_GUTTER as i8,
-                        top: 0,
-                        bottom: 0,
-                    }),
-            )
-            .exact_size(TABBAR_H)
-            .show_separator_line(false)
-            .show(ui, |ui| {
-                ui.style_mut().visuals.override_text_color = None;
-                let marks: Vec<widgets::TabMark> =
-                    self.tabs.iter().map(|t| t.editor_mark()).collect();
-                let labels: Vec<String> = (0..self.tabs.len())
-                    .map(|i| self.tabs[i].editor_tab_label(self.tab_unsaved(i)))
-                    .collect();
-                ui.horizontal_centered(|ui| {
-                    // reserve room for the ‹ › buttons on the right only when tabs overflow.
-                    // Reserve = the two arrows flush + the editor scrollbar gutter (`vscroll::BAR`):
-                    // this way the right arrow lands on the editor's TEXT boundary (the scrollbar takes
-                    // the outermost BAR px of the sheet) instead of the sheet's outer edge — otherwise
-                    // it "drifts" toward the window edge, BAR px to the right of the visible editor border.
-                    let row_h = ui.max_rect().height();
-                    // a pair of square arrows flush = 2 * row_h; + `vscroll::BAR` so the right arrow
-                    // lands exactly on the editor's TEXT boundary, not the sheet's outer edge
-                    let arrows_w = if self.tab_overflow {
-                        2.0 * row_h + crate::vscroll::BAR
-                    } else {
-                        0.0
-                    };
-                    // FULL strip width, before reserving the arrow slot — overflow is judged against
-                    // this (see below), not the narrowed viewport.
-                    let full_avail = ui.available_width();
-                    let scroll_w = (full_avail - arrows_w).max(0.0);
-                    // the strip viewport width changed (dock opened / closed / resized, or the window
-                    // resized): the active pill may have been pushed off the right edge, so re-assert
-                    // its visibility this frame (the dock "pushes" the tabs only until the active one
-                    // no longer fits, then the leading tabs scroll out of view under the dock).
-                    let view_changed = (scroll_w - self.tab_last_view_w).abs() > 0.5;
-                    let out = ui
-                        .allocate_ui(Vec2::new(scroll_w, row_h), |ui| {
-                            egui::ScrollArea::horizontal()
-                                .auto_shrink([false, false])
-                                .scroll_bar_visibility(
-                                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
-                                )
-                                .show(ui, |ui| {
-                                    if self.tab_scroll != 0.0 {
-                                        ui.scroll_with_delta(Vec2::new(self.tab_scroll, 0.0));
-                                        self.tab_scroll = 0.0;
-                                    }
-                                    ui.horizontal_centered(|ui| {
-                                        // scroll the active pill into view when it changed for a
-                                        // non-click reason (open / new / from a manager / Ctrl-Tab) OR
-                                        // when the strip narrowed (dock opened/resized) and pushed it
-                                        // off-screen. A click is handled below and keeps `tab_last_active`
-                                        // in sync, so it never counts as a change here.
-                                        let scroll_active =
-                                            self.active_tab != self.tab_last_active || view_changed;
-                                        // spacing between tabs + drag-to-reorder
-                                        let (select, close, reorder) = tab_strip(
-                                            ui,
-                                            &labels,
-                                            self.active_tab,
-                                            true,
-                                            Some(&marks),
-                                            CHROME_GUTTER,
-                                            true,
-                                            scroll_active,
-                                        );
-                                        if let Some(i) = select
-                                            && i != self.active_tab
-                                        {
-                                            self.active_tab = i;
-                                            self.focus_editor = true;
-                                        }
-                                        if let Some((from, to)) = reorder
-                                            && from < self.tabs.len()
-                                        {
-                                            let active_id = self.cur().map(|t| t.id);
-                                            let tab = self.tabs.remove(from);
-                                            let ins = (if to > from { to - 1 } else { to })
-                                                .min(self.tabs.len());
-                                            self.tabs.insert(ins, tab);
-                                            // the active tab follows its id
-                                            if let Some(aid) = active_id
-                                                && let Some(pos) =
-                                                    self.tabs.iter().position(|t| t.id == aid)
-                                            {
-                                                self.active_tab = pos;
-                                            }
-                                            self.focus_editor = true;
-                                        }
-                                        if let Some(i) = close {
-                                            self.request_close_tab(i);
-                                        }
-                                        // empty space: double-click to open a new tab
-                                        let empty = ui.allocate_response(
-                                            ui.available_size(),
-                                            egui::Sense::click(),
-                                        );
-                                        if empty.double_clicked() {
-                                            self.new_tab();
-                                        }
-                                        empty.on_hover_text("Double-click to add a tab");
-                                    });
-                                })
-                        })
-                        .inner;
-                    // Overflow = the tabs don't fit the FULL strip width. Judging against the
-                    // arrow-reserved (narrower) viewport would be self-sustaining: the arrows reserve
-                    // width → content "overflows" → arrows stay. So after a dock closes (full width
-                    // restored) the arrows would never disappear even when the tabs now fit. Measuring
-                    // against `full_avail` breaks that loop.
-                    self.tab_overflow = out.content_size.x > full_avail + 1.0;
-                    // ‹ › scroll buttons on the right (only shown while overflowing). Gap = 0:
-                    // the arrows are flush, and the right one lands exactly on the editor's right
-                    // border (reserve arrows_w = 2 * row_h = exactly two square arrows, no overhang).
-                    if self.tab_overflow {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        if qchevron(ui, true, "Scroll tabs left").clicked() {
-                            self.tab_scroll = 90.0;
-                        }
-                        if qchevron(ui, false, "Scroll tabs right").clicked() {
-                            self.tab_scroll = -90.0;
-                        }
-                    }
-                    // remember where the strip is now pointed: next frame, any active-tab change that
-                    // ISN'T a click on a visible pill (the click above already moved us here) — or a
-                    // viewport-width change — will differ from this and trigger the scroll-into-view.
-                    self.tab_last_active = self.active_tab;
-                    self.tab_last_view_w = scroll_w;
-                });
-            });
-    }
-
-    /// The chrome left inset IN THE WORK AREA (the split zone right of the dock): under an open dock
-    /// = 0 — the 4px seam comes from the dock's own right gutter (otherwise two would stack = 8px);
-    /// with no dock — the full gutter. One source for the invariant shared by the tabs, the result
-    /// header / sub-toolbar and the islands. Full-width title/toolbar/status bar are NOT covered here
-    /// — they always use the full gutter.
-    pub(crate) fn dock_left(&self) -> i8 {
-        if self.left_panel.is_some() {
-            0
-        } else {
-            CHROME_GUTTER as i8
-        }
-    }
-
-    /// The inner inset of the content islands (editor / result panel / tab pages). Horizontal: left
-    /// edge = `dock_left()` (0 under the dock — its right gutter is the seam), right = gutter. Top =
-    /// 0: the gap below the tabs/header comes from a spacer row (vgap / subbar top); without it the
-    /// island would sit 1px below the schema combo in the dock (a misalignment).
-    pub(crate) fn island_margin(&self) -> Margin {
-        Margin {
-            left: self.dock_left(),
-            right: CHROME_GUTTER as i8,
-            top: 0,
-            bottom: 0,
-        }
-    }
-
-    fn statusbar(&mut self, ui: &mut egui::Ui) {
-        // Plain bottom strip — no frame, no island, no top divider line: just the status texts on
-        // the chrome fill, vertically centred. scan / version carry no chip background.
-        // Right margin = the editor island's right margin (8) so the chips line up exactly with
-        // the editor's right border; in a restored window the corner resize grip (~14px of
-        // diagonals) lives there too, so pad past it instead of drawing the version under it.
-        let maximized = ui.input(|i| i.viewport().maximized).unwrap_or(false);
-        egui::Panel::bottom("status")
-            // The one chrome row deliberately off the 22px control grid: STATUSBAR_H (20) packs the
-            // bottom info line down to the minimum air around an 11px mono caps line.
-            .exact_size(STATUSBAR_H)
-            .frame(egui::Frame::new().fill(p().panel2).inner_margin(Margin {
-                left: CHROME_GUTTER as i8,
-                right: if maximized {
-                    CHROME_GUTTER as i8
-                } else {
-                    RESIZE_GRIP_W as i8
-                },
-                top: 0,
-                bottom: 0,
-            }))
-            .show_separator_line(false)
-            .show(ui, |ui| {
-                let sz = STATUSBAR_SIZE;
-                // One font override for the whole bar (swap Proportional↔Monospace to toggle the look:
-                // Monospace matches the editor and holds a fixed digit width; Proportional reads softer).
-                // Chips set their own family to match — keep the two in sync.
-                ui.style_mut().override_font_id =
-                    Some(egui::FontId::new(sz, egui::FontFamily::Proportional));
-                // A bare status reading: a 4px side inset so it clears a divider by the same 5px
-                // as a chip (1px item-spacing + the chip's own 4px accent padding).
-                let reading = |ui: &mut egui::Ui, text: String, color: egui::Color32| {
-                    egui::Frame::new()
-                        .inner_margin(egui::Margin::symmetric(4, 0))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(text).size(sz).color(color));
-                        });
-                };
-                ui.horizontal_centered(|ui| {
-                    // The right group is the OUTER, full-width right_to_left so it hugs the far-right
-                    // edge; the left status fills the remaining space in a nested left_to_right.
-                    // version · Encoding · EOL · Ln Col — reading right to left: the active SQL
-                    // tab's document state sits left of the version chip. In right_to_left, code
-                    // order is right-to-left.
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // Everything in this 1px-spacing zone clears a divider by the same 5px:
-                        // chips bring their own 4px accent padding, bare readings a 4px inset.
-                        ui.spacing_mut().item_spacing.x = 1.0;
-                        self.version_chip(ui, sz); // rightmost — links to the About/version page
-                                                   // editor status (SQL tabs) — right-to-left order: Encoding, EOL, Ln Col;
-                                                   // guarded by the editor check so a non-editor tab paints no orphan dividers
-                        if let Some(t) = self.cur().filter(|t| t.is_editor()) {
-                            let (enc, eol) = match &t.doc {
-                                TabDoc::Ready(d) => (d.encoding_label.clone(), d.eol.label()),
-                                _ => ("UTF-8".to_owned(), "—"),
-                            };
-                            toolbar_divider(ui);
-                            reading(ui, enc, p().text);
-                            toolbar_divider(ui);
-                            reading(ui, eol.to_owned(), p().text);
-                            toolbar_divider(ui);
-                            reading(
-                                ui,
-                                format!("Ln {} Col {}", self.cursor_ln, self.cursor_col),
-                                p().text,
-                            );
-                        }
-                        // LEFT — connection · scan in the corner, then the active tab's process
-                        // status (SQL run / Find). Crash text goes to a modal, not here.
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            // hard-clip the left block to the space the right group left over, so
-                            // a long message never overdraws the editor/version texts when narrow
-                            ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
-                            // connection → scan, reading left to right. The connection chip
-                            // (→ active connection tab) shows while connected / broken; the scan
-                            // chip (→ Scan tab) only while connected (a live collector to report).
-                            // Dividers sit only BETWEEN painted items (`painted`) — one at the
-                            // row's left edge would dangle.
-                            let mut painted = false;
-                            if (self.connected || self.conn_lost.is_some())
-                                && !self.active_label.is_empty()
-                            {
-                                self.conn_chip(ui, sz);
-                                painted = true;
-                            }
-                            if self.connected {
-                                if painted {
-                                    toolbar_divider(ui);
-                                }
-                                self.scan_chip(ui, sz);
-                                painted = true;
-                            }
-                            // the active SQL tab's run timer (total, seconds)
-                            if let Some(timer) = self.run_timer_text() {
-                                if painted {
-                                    toolbar_divider(ui);
-                                }
-                                reading(ui, timer, p().text);
-                                if self.cur().is_some_and(|t| t.running) {
-                                    ui.ctx().request_repaint_after(
-                                        std::time::Duration::from_millis(33),
-                                    );
-                                }
-                            }
-                            // the active tab's process execution status (SQL run / Find):
-                            // success/error/progress — bound to the editor tab
-                            if let Some((msg, is_err)) =
-                                self.cur().and_then(|t| t.proc_status.clone())
-                            {
-                                if painted {
-                                    toolbar_divider(ui);
-                                }
-                                reading(ui, msg, if is_err { p().danger } else { p().text });
-                            }
-                            // (the panic-recovery message no longer lives here — it goes to the error
-                            // modal now, see `ui()`. The status bar carries no crash text.)
-                        });
-                    });
-                });
-            });
-    }
-
-    fn result_panel(&mut self, ui: &mut egui::Ui) {
-        let ctx = &ui.ctx().clone();
-        let max_h = (ctx.content_rect().height() - 180.0).max(160.0);
-        // height lives with the active tab, so resizing one tab's result panel doesn't
-        // bleed into the others
-        let mut rh = self
-            .cur()
-            .map_or(300.0, |t| t.result_height)
-            .clamp(120.0, max_h);
-        // maximize state also lives with the tab, so one tab's full-screen result doesn't
-        // carry over to another
-        let mut full = self.cur().is_some_and(|t| t.result_full);
-        // full mode: fill exactly the remaining work area (above the status bar + bottom border),
-        // so the editor collapses and the result never overlaps the status bar.
-        let panel_h = if full { ui.available_height() } else { rh };
-        egui::Panel::bottom("result")
-            .resizable(false)
-            .exact_size(panel_h)
-            .show_separator_line(false)
-            .frame(egui::Frame::new().fill(p().panel2))
-            .show(ui, |ui| {
-                // one compact bar: tabs (left) · resize grab (fill) · maximize · close (right)
-                egui::Panel::top("result_bar")
-                    .exact_size(TABBAR_H)
-                    .show_separator_line(false)
-                    .frame(egui::Frame::new().fill(p().panel2).inner_margin(Margin {
-                        // under the dock left=0, like the editor tabs and the grid body — otherwise
-                        // the result header (pills) would drift 4px to the right of everything else
-                        left: self.dock_left(),
-                        right: CHROME_GUTTER as i8,
-                        top: 0,
-                        bottom: 0,
-                    }))
-                    .show(ui, |ui| {
-                        ui.style_mut().visuals.override_text_color = None;
-                        let active_rt = self.cur().map_or(0, |t| t.panel_active);
-                        let mut do_close = false;
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            // maximize/restore ↔ close — 22px squares with the same `ICON_GAP` as the
-                            // toolbar icons. The `‹ ›` arrow pair inside the tab lane stays tight
-                            // (item_spacing.x=0 in its own block) — its `2 * row_h` reserve depends on
-                            // that; this gap only pushes the action cluster away from the lane/arrows.
-                            ui.spacing_mut().item_spacing.x = ICON_GAP;
-                            if close_x(ui, "Close results panel") {
-                                do_close = true;
-                            }
-                            let (icon, tip) = if full {
-                                (ic::COLLAPSE, "Restore result panel")
-                            } else {
-                                (ic::EXPAND, "Maximize result panel")
-                            };
-                            if qbtn(ui, icon, tip).clicked() {
-                                full = !full;
-                            }
-                            // remaining space (left→right): tabs, then the resize grab. The panel
-                            // action icons (maximize/close) already reserved their fixed zone on
-                            // the right; the tab lane scrolls inside what's left, with the same
-                            // ‹ › buttons as the editor tab strip once it overflows — every
-                            // result tab stays reachable (Delta v2.1 §5: never under the icons).
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                let (names, marks) = self.result_strip();
-                                let row_h = ui.max_rect().height();
-                                // last frame's overflow decides whether ‹ › reserve their slot
-                                // (one-frame lag, same as the editor tab strip's arrows)
-                                let overflow_id = egui::Id::unique("result_lane_overflow");
-                                let scroll_id = egui::Id::unique("result_lane_scroll");
-                                let was_overflow: bool = ui
-                                    .ctx()
-                                    .data_mut(|d| d.get_temp(overflow_id).unwrap_or(false));
-                                // a pair of square arrows flush = 2 * row_h
-                                let arrows_w =
-                                    if was_overflow { 2.0 * row_h } else { 0.0 };
-                                let scroll_w = (ui.available_width() - arrows_w).max(0.0);
-                                let mut sel = None;
-                                let out = ui
-                                    .allocate_ui(Vec2::new(scroll_w, row_h), |ui| {
-                                        egui::ScrollArea::horizontal()
-                                            .auto_shrink([false, false])
-                                            .scroll_bar_visibility(
-                                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
-                                            )
-                                            .show(ui, |ui| {
-                                                let pend: f32 = ui.ctx().data_mut(|d| {
-                                                    d.get_temp(scroll_id).unwrap_or(0.0)
-                                                });
-                                                if pend != 0.0 {
-                                                    ui.scroll_with_delta(Vec2::new(pend, 0.0));
-                                                    ui.ctx().data_mut(|d| {
-                                                        d.insert_temp(scroll_id, 0.0f32)
-                                                    });
-                                                }
-                                                ui.horizontal_centered(|ui| {
-                                                    let (s, _, _) = tab_strip(
-                                                        ui, &names, active_rt, false, Some(&marks), CHROME_GUTTER, false, false,
-                                                    );
-                                                    sel = s;
-                                                });
-                                            })
-                                    })
-                                    .inner;
-                                let overflow =
-                                    out.content_size.x > out.inner_rect.width() + 1.0;
-                                ui.ctx().data_mut(|d| d.insert_temp(overflow_id, overflow));
-                                // overflow is detected with a one-frame lag; on a state CHANGE we
-                                // force the next frame, otherwise after a background query the arrows
-                                // would only appear after the mouse moves (no input → no repaint)
-                                if overflow != was_overflow {
-                                    ui.ctx().request_repaint();
-                                }
-                                if was_overflow {
-                                    // gap=0: the arrows are flush; the group = 2 * row_h, butts up
-                                    // against the tab lane's right edge and no longer overlaps maximize/close
-                                    ui.spacing_mut().item_spacing.x = 0.0;
-                                    if qchevron(ui, true, "Scroll result tabs left").clicked() {
-                                        ui.ctx()
-                                            .data_mut(|d| d.insert_temp(scroll_id, 90.0f32));
-                                    }
-                                    if qchevron(ui, false, "Scroll result tabs right").clicked() {
-                                        ui.ctx()
-                                            .data_mut(|d| d.insert_temp(scroll_id, -90.0f32));
-                                    }
-                                }
-                                if let Some(i) = sel {
-                                    self.clear_grid_selection(); // selection belongs to the old sheet
-                                    if let Some(t) = self.cur_mut() {
-                                        // just switch — each sheet keeps its own revealed-row
-                                        // count / scroll, so coming back shows where you left off
-                                        t.panel_active = i;
-                                    }
-                                }
-                                // remaining width left for the tab lane; resize lives on the
-                                // full-width grab strip above the panel (see below)
-                            });
-                        });
-                        if do_close {
-                            // closing the panel abandons any parked lazy stream with it — the worker
-                            // ends it via the cancel ladder and hands the connection back
-                            self.close_lazy_stream(self.active_tab);
-                            if let Some(t) = self.cur_mut() {
-                                t.clear_panel();
-                                t.search_hl.clear();
-                            }
-                            full = false;
-                        }
-                    });
-
-                // result work-area toolbar — a chrome strip under the result tabs
-                subbar(ui, "result_toolbar_bar", self.dock_left(), |ui| {
-                    self.result_toolbar(ui)
-                });
-
-                // 4px sub-toolbar → grid spacer (island_margin top is now 0; the gap comes from a
-                // spacer, as with the data islands in the managers)
-                crate::widgets::vgap(ui, "gap_result_grid");
-                ui.spacing_mut().item_spacing.y = 0.0;
-                // body — the active sheet within the side gutters
-                egui::Frame::new()
-                    .inner_margin(self.island_margin())
-                    .show(ui, |ui| {
-                        island(ui, |ui| self.result_body(ui));
-                    });
-            });
-        // resize grab + visible gap between the editor and the result panel: a thin full-width
-        // chrome strip; drag it anywhere to resize (no resize while maximized)
-        if !full {
-            // the grab strip = the single gutter (4px), like every strip; it is the ONLY gap between
-            // the editor and the result header (editor island bottom:0 → grab → result_bar top:0)
-            const RESULT_GAP: f32 = CHROME_GUTTER;
-            let inner = egui::Panel::bottom("result_grab")
-                .resizable(false)
-                .exact_size(RESULT_GAP)
-                .show_separator_line(false)
-                .frame(egui::Frame::new().fill(p().panel))
-                .show(ui, |ui| {
-                    ui.allocate_exact_size(ui.available_size(), egui::Sense::drag())
-                })
-                .inner
-                .1;
-            if inner.hovered() || inner.dragged() {
-                ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
-            }
-            if inner.dragged() {
-                rh = (rh - inner.drag_delta().y).clamp(120.0, max_h);
-                // the user chose a size → stop auto-sizing the panel to fit the default row count
-                if let Some(t) = self.cur_mut() {
-                    t.result_height_user_set = true;
-                }
-            }
-        }
-        // auto-size a fresh (never user-resized) panel to the EXACT height that fits DEFAULT_RESULT_ROWS
-        // whole data rows — snap straight to the target pixel height instead of nudging by whole rows
-        // (a floor row-count settles anywhere within a 22px band, leaving a partial row peeking ≈10.5).
-        // target = fixed chrome above the grid (tabs + sub-toolbar + spacer) + grid::panel_height_for
-        // (the grid's header band + N data rows + the horizontal bar's groove below the last row —
-        // the exact inverse of grid::rows_fit). Once the user drags, this stops.
-        let user_set = self.cur().is_some_and(|t| t.result_height_user_set);
-        if !user_set {
-            let target =
-                (TABBAR_H + SUBBAR_H + CHROME_GUTTER + grid::panel_height_for(DEFAULT_RESULT_ROWS))
-                    .clamp(120.0, max_h);
-            if (rh - target).abs() > 0.5 {
-                rh = target;
-                ctx.request_repaint(); // settle on the next frame
-            }
-        }
-        // persist the (possibly dragged / auto-sized) height + maximize state back onto the active tab
-        if let Some(t) = self.cur_mut() {
-            t.result_height = rh;
-            t.result_full = full;
-        }
-    }
-
-    /// Result work-area toolbar icons (Refresh / Fetch next / Fetch all). Sits in a chrome strip
-    /// under the result tabs; enabled per the active sheet's state (only refresh-able data grids).
-    fn result_toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.spacing_mut().item_spacing.x = ICON_GAP;
-        let busy = self.tab_busy();
-        let has_sheet = self.cur().is_some_and(|t| !t.panel.is_empty());
-        // Refresh — re-run the action that produced the active sheet (data / Find)
-        if has_sheet && !busy {
-            if qbtn_sm(ui, ic::REFRESH, p().text, "Refresh").clicked() {
-                self.refresh_active_output();
-            }
-        } else {
-            qbtn_off_sm(ui, ic::REFRESH, "Refresh");
-        }
-        // Fetch (lazy load) — drawn ALWAYS so the toolbar is complete (dimmed by default); only a LIVE
-        // lazy grid (the COPY-streamed last SELECT with rows still on the server) arms them. A fully
-        // buffered grid already shows everything, so its fetch buttons stay inert.
-        let armed = self
-            .cur_data()
-            .is_some_and(|r| r.lazy && r.more && !r.fetching);
-        // a stale result (an idle-dropped stream, or a non-last statement's capped initial buffer):
-        // the buttons stay live PERMANENTLY as the partial-grid indicator (with the tab's `…`) — every
-        // click explains there's nothing more to fetch here. Mutually exclusive with `armed` (stale
-        // grids are never lazy+more), and the `else if` only reaches it when !armed. A fully-fetched
-        // grid (lazy=false, more=false, !stale) falls through to the inert branch.
-        let stale = self.cur_data().is_some_and(|r| r.stale);
-        if armed {
-            if qbtn_sm(ui, ic::FETCH_NEXT, p().text, "Fetch next page").clicked() {
-                self.fetch_more();
-            }
-            if qbtn_sm(ui, ic::FETCH_ALL, p().text, "Fetch to end (+100 MB)").clicked() {
-                self.fetch_all();
-            }
-        } else if stale {
-            if qbtn_sm(ui, ic::FETCH_NEXT, p().text, "Fetch next page").clicked() {
-                self.fetch_closed_notice();
-            }
-            if qbtn_sm(ui, ic::FETCH_ALL, p().text, "Fetch to end (+100 MB)").clicked() {
-                self.fetch_closed_notice();
-            }
-        } else {
-            qbtn_off_sm(ui, ic::FETCH_NEXT, "Fetch next page");
-            qbtn_off_sm(ui, ic::FETCH_ALL, "Fetch to end");
-        }
-    }
-
-    /// A fetch button was clicked on a `stale` grid — one with more rows on the server but no live
-    /// stream to pull them (a stream closed after idling / a reconnect / a new run, or a non-last
-    /// statement whose initial buffer was capped). Explain it in a modal. The buttons deliberately
-    /// STAY armed — together with the `…` on the result tab they are the standing indicator that
-    /// this grid is partial, and every further click re-explains.
-    fn fetch_closed_notice(&mut self) {
-        self.error_modal = Some(
-            "No more rows can be fetched for this result — it isn't a live stream (an earlier \
-             statement's buffered page, or a stream closed after idling / a reconnect / a new run). \
-             Re-run the statement on its own (Refresh) to load the full result."
-                .to_owned(),
-        );
-    }
-
-    /// Re-run the action that produced the active panel sheet: data grid → its statement;
-    /// the Find sheet → the search.
-    fn refresh_active_output(&mut self) {
-        if matches!(
-            self.cur().and_then(|t| t.cur_panel()),
-            Some(ResultTab::Probe(_))
-        ) {
-            let q = self.find_query.clone();
-            self.start_search(q);
-        } else if self.cur_data().is_some_and(|r| !r.sql.is_empty()) {
-            self.refresh_current_result();
-        }
-    }
-
-    /// The static editor/process action group, drawn inline in the main icon-toolbar (see
-    /// [`icon_toolbar`]). **The set never changes from tab to tab** — every icon keeps its slot;
-    /// only whether it is live or dimmed changes. So the toolbar never jumps as you switch tabs.
-    ///
-    /// Layout: `Refact · Inspect · Execute · Stop` (one function key each: F9 / F10 / F8 / F7).
-    /// - Refact (F9) — a parked placeholder (future automatic SQL refactor) → dimmed.
-    /// - Inspect (F10) — Connection = Test connection. Dimmed on SQL (placeholder). Tooltips stay
-    ///   tab-neutral so they don't mislead when SQL Inspect is wired up later.
-    /// - Execute (F8) is live on a SQL tab with text, connected and idle (see [`Self::run_verb`]).
-    /// - Stop (F7) is red while anything runs on the active tab (a SQL query, a fetch-all reveal,
-    ///   or a background search) and dispatches via [`Self::stop_verb`]; dimmed otherwise.
-    ///
-    /// Connection / About / Meta tabs add nothing here — their actions live on the tabs
-    /// themselves. (An earlier design mirrored them into the toolbar; that was dropped as redundant.)
-    fn editor_action_group(&mut self, ui: &mut egui::Ui) {
-        // One uniform spacing step between neighbouring icons (SPACE_1 = 4px) — Stop sits on the same
-        // rhythm as the rest (the earlier extra SPACE_2 gap before it read as stray empty space).
-        ui.spacing_mut().item_spacing.x = SPACE_1;
-        let is_sql = self.is_sql_tab();
-        let is_conn = self.is_connection_tab();
-        // Scan tab maps the metadata-collector controls onto the existing slots: Execute (play) =
-        // Enable the scanner, Stop = Disable it (both live only while connected, so there's a live
-        // collector to drive); Apply is the toolbar Save. `scan_stopped` = currently parked
-        // (user-disabled or over budget).
-        let is_scan = self.is_scan_tab();
-        let scan_live = is_scan && self.connected;
-        let scan_stopped = self.collector_status.stopped;
-        let active_running = self.cur().is_some_and(|t| t.running); // a query/fetch actively churning
-        let bg_proc = self.cur().is_some_and(|t| t.proc.is_some());
-        // a live lazy fetch on THIS TAB (any of its grids) — not the active sub-tab only, so switching
-        // result sub-tabs during "fetch to end" doesn't flip Stop from pause to a hard cancel
-        let lazy_fetching = self.cur().is_some_and(|t| panel_lazy_fetching(&t.panel));
-        let run_timing = self.cur().is_some_and(|t| t.run_timing); // the INITIAL query is still executing
-        let has_sql = self
-            .cur()
-            .is_some_and(|t| matches!(&t.doc, TabDoc::Ready(d) if d.char_count() > 0));
-
-        // Execute — THE action of the loop, the strip's leading verb (green when armed). Live for
-        // SQL today; on the Scan tab it Enables the (stopped) metadata collector instead; on a
-        // connection page it Connects with the form's current values (the connect entry point).
-        if is_sql && self.connected && !active_running && !bg_proc && has_sql {
-            if qbtn_col(ui, ic::PLAY, p().ok, "Execute selection / all (F8)").clicked() {
-                self.run_verb();
-            }
-        } else if scan_live && scan_stopped {
-            if qbtn_col(ui, ic::PLAY, p().ok, "Enable scan (F8)").clicked() {
-                self.run_verb();
-            }
-        } else if is_conn {
-            // connecting to a connection page: live unless one is already in flight or this very
-            // connection is the active one (switching to a DIFFERENT connection stays live — the
-            // busy guard prompts about running work first)
-            let connecting = self.connect_rx.is_some();
-            if connecting {
-                qbtn_off(ui, ic::PLAY, "Connect (already connecting)");
-            } else if self.conn_page_is_active() {
-                qbtn_off(ui, ic::PLAY, "Connect (this connection is already active)");
-            } else if qbtn_col(ui, ic::PLAY, p().ok, "Connect (F8)").clicked() {
-                self.run_verb();
-            }
-        } else {
-            let why = if is_scan && !self.connected {
-                "Enable scan (connect first)"
-            } else if is_scan {
-                "Enable scan (already running)"
-            } else if !is_sql {
-                "Execute (SQL tab)"
-            } else if !self.connected {
-                "Execute (connect first)"
-            } else if active_running {
-                "Execute (a query is already running on this tab)"
-            } else if bg_proc {
-                "Execute (a search is running on this tab)"
-            } else if !has_sql {
-                "Execute (the editor is empty)"
-            } else {
-                "Execute"
-            };
-            qbtn_off(ui, ic::PLAY, why);
-        }
-
-        // Execute in separate sessions — the SECOND run verb, right of Execute: the same green
-        // play triangle with a three-bar badge. SQL tabs only; Ctrl+F8 mirrors it (see
-        // [`RunMode::Multi`]). Drawn on every tab (the strip is static — icons keep their slots).
-        if is_sql && self.connected && !active_running && !bg_proc && has_sql {
-            if qbtn_col(ui, ic::PLAY_MULTI, p().ok, MULTI_RUN_TIP).clicked() {
-                self.execute(RunMode::Multi);
-            }
-        } else {
-            let why = if !is_sql {
-                "Execute in separate sessions (SQL tab)"
-            } else if !self.connected {
-                "Execute in separate sessions (connect first)"
-            } else if active_running {
-                "Execute in separate sessions (a query is already running on this tab)"
-            } else if bg_proc {
-                "Execute in separate sessions (a search is running on this tab)"
-            } else {
-                "Execute in separate sessions (the editor is empty)"
-            };
-            qbtn_off(ui, ic::PLAY_MULTI, why);
-        }
-
-        // Stop — right after Execute (the loop's two verbs sit together). Red while anything runs.
-        // For a LIVE lazy fetch it PAUSES the stream (lightning — stays open, a later fetch resumes
-        // it); for a churning buffered run / initial load it sends a server CancelRequest; for a
-        // background search it cancels it.
-        if active_running || bg_proc {
-            // during the INITIAL execution Stop ABORTS the query (→ a red "Query cancelled" error); a
-            // incremental fetch (run_timing already cleared) PAUSES instead, keeping the partial result
-            let pausing = active_running && !run_timing && lazy_fetching;
-            let stop_requested = self.cur().is_some_and(|t| t.stop_requested);
-            let tip = if pausing {
-                "Pause fetch (F7)"
-            } else if active_running && self.stop_stalled() {
-                "Force stop — the query ignores cancellation (F7)"
-            } else if active_running && stop_requested {
-                "Cancelling… (F7)"
-            } else if active_running {
-                "Stop query (F7)"
-            } else {
-                "Stop process (F7)"
-            };
-            if qbtn_col(ui, icons::STOP, p().danger, tip).clicked() {
-                self.stop_verb();
-            }
-        } else if scan_live && !scan_stopped {
-            // Scan tab: the scanner is running → Stop = Disable it (pause the collector)
-            if qbtn_col(ui, icons::STOP, p().danger, "Disable scan (F7)").clicked() {
-                self.stop_verb();
-            }
-        } else if self.conn_page_is_active() {
-            // the active connection's page: its Stop verb is Disconnect — the per-tab twin of
-            // Execute = Connect above (never disconnects silently). On every other tab with
-            // nothing running the lightning is dimmed, like any per-tab verb.
-            if qbtn_col(ui, icons::STOP, p().danger, "Disconnect (F7)").clicked() {
-                self.stop_verb();
-            }
-        } else {
-            qbtn_off(ui, icons::STOP, "Nothing to stop");
-        }
-
-        // Refact — parked placeholder (future automatic SQL refactor, F9) → always dimmed.
-        // The Format glyph stays: it's the natural visual for "reformat source", and the tooltip
-        // clarifies the SQL meaning (Refact).
-        let why = if is_sql {
-            "Refact (F9) — coming soon"
-        } else {
-            "Refact (SQL tab)"
-        };
-        qbtn_off(ui, icons::FORMAT, why);
-
-        // Inspect — "check that the current thing is correct / works". Connection = Test connection
-        // (probe the server, result in the Test modal). SQL = parked. Dimmed when the action doesn't
-        // apply. Tooltip stays tab-neutral so it ages well when SQL Inspect lands.
-        let conn_testing = self.test_rx.is_some();
-        if is_conn && !conn_testing {
-            if qbtn(ui, icons::CHECK, "Test connection (F10)").clicked() {
-                self.start_conn_test();
-            }
-        } else {
-            let why = if is_sql {
-                "Inspect (F10) — coming soon"
-            } else if is_conn {
-                "Test connection (a test is already running)"
-            } else {
-                "Inspect (Connection tab)"
-            };
-            qbtn_off(ui, icons::CHECK, why);
-        }
-    }
-
-    /// Drop both cell and whole-row selection in the result grid (the active sheet changed, or a
-    /// re-sort/re-run made the old indices meaningless).
-    fn clear_grid_selection(&mut self) {
-        self.grid_sel = None;
-        self.grid_rows.clear();
-        self.grid_row_anchor = None;
-    }
-
-    /// Update the whole-row selection after a click on the "#" gutter (visible row index). Plain
-    /// click: just this row. Ctrl: toggle this row in/out, keeping the rest. Alt: extend a range from
-    /// the anchor to this row (additive when Ctrl is also held).
-    fn update_row_sel(&mut self, r: usize, ctrl: bool, alt: bool) {
-        if alt {
-            let a = self.grid_row_anchor.unwrap_or(r);
-            if !ctrl {
-                self.grid_rows.clear();
-            }
-            for x in a.min(r)..=a.max(r) {
-                self.grid_rows.insert(x);
-            }
-            // keep the anchor so the range can be re-dragged from the same origin
-        } else if ctrl {
-            if !self.grid_rows.remove(&r) {
-                self.grid_rows.insert(r);
-            }
-            self.grid_row_anchor = Some(r);
-        } else {
-            self.grid_rows.clear();
-            self.grid_rows.insert(r);
-            self.grid_row_anchor = Some(r);
-        }
-    }
-
-    /// Fold a grid frame's selection output into the app state — one rule shared by the data and
-    /// probe sheets: a "#"-gutter click drives the whole-row selection, a column reorder just drops
-    /// the cell selection, anything else adopts the grid's cell selection (clearing the row
-    /// selection when a fresh cell interaction superseded it).
-    fn apply_grid_selection(&mut self, out: &grid::GridOutput) {
-        if let Some((r, ctrl, alt)) = out.row_click {
-            self.update_row_sel(r, ctrl, alt);
-            self.grid_sel = None; // row selection supersedes cell selection
-        } else if out.reorder.is_some() {
-            self.grid_sel = None;
-        } else {
-            if out.clear_rows {
-                self.grid_rows.clear();
-                self.grid_row_anchor = None;
-            }
-            self.grid_sel = out.sel;
-        }
-    }
-
-    /// Render the active result sheet: a data grid (SQL result / status) or a probe
-    /// (search matches). A click links back to the editor (status error line, search match
-    /// position). During a still-empty run it shows a soft placeholder.
-    fn result_body(&mut self, ui: &mut egui::Ui) {
-        ui.set_min_size(ui.available_size());
-        // rows the body can show, from the shared grid::rows_fit — so the panel can pre-size the
-        // first page even before the first rows arrive (no flash)
-        let cap = grid::rows_fit(ui.max_rect().height());
-        let i = self.active_tab;
-        let (n_sheets, active, busy) = match self.tabs.get(i) {
-            Some(t) => (t.panel.len(), t.panel_active, t.running || t.proc.is_some()),
-            None => return,
-        };
-        // "Running" flips to "Cancelling" the moment a Stop is pending — visible feedback that the
-        // click registered while the cancel makes its way to the server
-        let pill = if self.tabs[i].stop_requested {
-            "Cancelling"
-        } else {
-            "Running"
-        };
-        // the active result tab has no backing sheet — the panel is empty, OR the user switched to a
-        // pending statement's placeholder tab (its sheet isn't produced yet). While a run is in flight
-        // show the centered Running pill, NOT a stale earlier sheet (the old `.min(len-1)` clamp showed
-        // the previous statement's grid here).
-        if active >= n_sheets {
-            if busy {
-                if cap > 0 {
-                    self.tabs[i].last_visible_rows = cap; // pre-size during loading
-                }
-                let area = ui.max_rect();
-                let tsec = ui.input(|inp| inp.time) as f32;
-                widgets::running_overlay(ui, area, tsec, pill); // accent pill, centred, animated dots
-                return;
-            }
-            if n_sheets == 0 {
-                return; // empty + idle → nothing
-            }
-            // idle but the active index is stale (a pending tab that never materialized, e.g. an
-            // aborted batch) → fall through and clamp to the last real sheet
-        }
-        let idx = active.min(n_sheets - 1);
-        // take the sheet out for the duration of drawing, put it back at the end
-        let mut sheet = std::mem::replace(
-            &mut self.tabs[i].panel[idx],
-            ResultTab::Data(ResultSet::new(Vec::new(), Vec::new())),
-        );
-        let sel = self.grid_sel;
-        let mut goto: Option<(usize, usize)> = None;
-        let mut reset_idle = false; // a lazy grid interacted with → reset its idle timeout
-        let grid_rows_fit: usize; // whole rows the data area can show (for the next first page)
-        match &mut sheet {
-            ResultTab::Data(rs) => {
-                if rs.view_dirty {
-                    rs.rebuild_view(); // sort changed, or rows grew under an active sort
-                }
-                let rows = rs.rows.len(); // show every row fetched so far (the grid is virtualized)
-                let err_flag = rs.err;
-                let err_col = if rs.err { Some(0usize) } else { None };
-                let row = |r: usize| std::borrow::Cow::Borrowed(&rs.rows[rs.data_row(r)]);
-                let err = |_r: usize| err_flag;
-                let mut scroll = rs.scroll;
-                let mut fade = rs.fade;
-                let out = grid::result_grid(
-                    ui,
-                    &rs.gm,
-                    rows,
-                    sel,
-                    &row,
-                    &err,
-                    err_col,
-                    &rs.sort,
-                    &self.grid_rows,
-                    &mut scroll,
-                    &mut fade,
-                );
-                grid_rows_fit = out.rows_fit;
-                if let Some(c) = out.copy.clone() {
-                    ui.ctx().copy_text(c);
-                }
-                // any interaction with a live lazy grid keeps its stream alive (resets idle timeout)
-                reset_idle = rs.lazy
-                    && (scroll != rs.scroll
-                        || out.copy.is_some()
-                        || out.clicked_row.is_some()
-                        || out.sel.is_some()
-                        || out.sort_click.is_some()
-                        || out.row_click.is_some());
-                rs.scroll = scroll;
-                rs.fade = fade;
-                rs.gm.apply(&out);
-                if let Some((col, additive)) = out.sort_click {
-                    rs.toggle_sort(col, additive);
-                    rs.scroll.0 = 0.0; // jump to the top so the new order is visible
-                    self.clear_grid_selection(); // row order changed → both selections invalid
-                } else {
-                    self.apply_grid_selection(&out);
-                }
-                if out.clicked_row.is_some()
-                    && let Some(line) = rs.goto_line
-                {
-                    goto = Some((line.saturating_sub(1), 0));
-                }
-            }
-            ResultTab::Probe(res) => {
-                let count = res.len();
-                let row = |r: usize| std::borrow::Cow::Owned(res.row_values(r));
-                let err = |_r: usize| false;
-                let mut scroll = res.scroll;
-                let mut fade = res.fade;
-                let out = grid::result_grid(
-                    ui,
-                    &res.grid,
-                    count,
-                    sel,
-                    &row,
-                    &err,
-                    None,
-                    &[],
-                    &self.grid_rows,
-                    &mut scroll,
-                    &mut fade,
-                );
-                grid_rows_fit = out.rows_fit;
-                if let Some(c) = out.copy.clone() {
-                    ui.ctx().copy_text(c);
-                }
-                res.scroll = scroll;
-                res.fade = fade;
-                res.grid.apply(&out);
-                self.apply_grid_selection(&out);
-                if let Some(r) = out.clicked_row {
-                    goto = res.matches.get(r).map(|m| (m.line, m.col));
-                }
-            }
-        }
-        self.tabs[i].panel[idx] = sheet; // put the sheet back
-                                         // a still-loading grid (a first page / a Refresh with no rows yet) → the activity pill
-        let loading =
-            self.tabs[i].running && self.tabs[i].cur_data().is_some_and(|rs| rs.rows.is_empty());
-        if loading {
-            let area = ui.max_rect();
-            let tsec = ui.input(|inp| inp.time) as f32;
-            widgets::running_overlay(ui, area, tsec, pill);
-        }
-        if grid_rows_fit > 0 {
-            // remember THIS tab's on-screen row capacity (persists while the panel is closed) so
-            // the next run's first page fills the visible area exactly. We deliberately do NOT
-            // auto-fetch when the panel is enlarged — the user drives incremental fetch with buttons.
-            self.tabs[i].last_visible_rows = grid_rows_fit;
-        }
-        if reset_idle {
-            self.tabs[i].last_fetch = Some(std::time::Instant::now());
-        }
-        if let Some(g) = goto {
-            self.tabs[i].pending_goto = Some((g, g));
-            self.focus_editor = true;
-        }
-    }
-
     fn editor(&mut self, ui: &mut egui::Ui) {
         // each non-editor kind renders its own body instead of the SQL editor
         if self.is_connection_tab() {
@@ -3524,6 +1530,10 @@ impl JustQueryApp {
         }
         if self.is_scan_tab() {
             self.scan_tab(ui);
+            return;
+        }
+        if self.is_settings_tab() {
+            self.settings_tab(ui);
             return;
         }
         egui::CentralPanel::default()
@@ -3690,14 +1700,6 @@ impl JustQueryApp {
     // ============================================================
     //  Background processes (search)
     // ============================================================
-
-    /// The active tab is busy with background work ACTIVELY churning (a query/fetch in progress or a
-    /// background search): gates the launch of other processes. A PARKED lazy stream (worker alive, waiting
-    /// for the user to fetch more) is deliberately NOT busy — Execute/Refresh stay live and
-    /// transparently close + replace it (the run is deferred until the connection returns via Done).
-    fn tab_busy(&self) -> bool {
-        self.cur().is_some_and(|t| t.running || t.proc.is_some())
-    }
 
     /// Start a background search for `query` over the active tab → a results sheet (ADD).
     /// The editor stays live during the search (it reads a snapshot); other processes and
@@ -3926,13 +1928,15 @@ impl JustQueryApp {
                         egui::ScrollArea::vertical()
                             .max_height(n.min(max_rows) as f32 * row_h)
                             .auto_shrink([false, true])
-                            .show(ui, |ui| {
+                            .show_rows(ui, row_h, n, |ui, range| {
+                                // virtualized: only the visible rows are laid out
                                 ui.set_width(w);
+                                ui.spacing_mut().item_spacing.y = 0.0;
                                 let sel = self.ac.sel;
-                                for i in 0..n {
+                                for i in range {
                                     let (label, kind) = {
                                         let it = &self.ac.items[i];
-                                        (it.label.clone(), it.kind)
+                                        (it.label.as_str(), it.kind)
                                     };
                                     let (rect, resp) = ui.allocate_exact_size(
                                         egui::vec2(w, row_h),
@@ -4012,10 +2016,12 @@ impl JustQueryApp {
             }
             ConfirmAction::FetchRest(..) => (
                 "Large result",
-                "Another 100 MB of data has been fetched for this result. Everything fetched is \
-                 kept in memory — fetching further may exhaust it. Continue to the end of the \
-                 result?"
-                    .to_owned(),
+                format!(
+                    "Another {} MB of data has been fetched for this result. Everything fetched \
+                     is kept in memory — fetching further may exhaust it. Continue to the end \
+                     of the result?",
+                    self.settings.results.fetch_warn_mb
+                ),
                 "Continue",
             ),
             ConfirmAction::ForceStop(_) => (
@@ -4071,6 +2077,7 @@ impl JustQueryApp {
                         }
                         self.delete_connection(id);
                     }
+                    self.persist_connections(); // one store write for the whole selection
                     self.conn_sel.clear();
                     self.conn_anchor = None;
                     self.confirm = None;

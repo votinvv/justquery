@@ -20,8 +20,9 @@ use crate::dialog::now_hms;
 use crate::metadata::{
     CollectorSettings, CollectorStatus, LogLine, MetaCol, MetaObjRow, SharedStore,
 };
+use eframe::egui;
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -49,6 +50,7 @@ pub(crate) enum CollectorMsg {
 pub(crate) struct CollectorHandle {
     cmd: Sender<CollectorCmd>,
     pub rx: Receiver<CollectorMsg>,
+    stop: Arc<AtomicBool>, // raised on drop: a scan in progress stops at its next schema
 }
 
 impl CollectorHandle {
@@ -81,22 +83,50 @@ impl CollectorHandle {
 
 impl Drop for CollectorHandle {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
         let _ = self.cmd.send(CollectorCmd::Shutdown);
     }
 }
 
-/// Spawn the collector worker for `params` with initial `settings`, writing into `shared`.
+/// The worker's channel to the UI plus the egui context to wake it with: a message means a
+/// frame, so the UI never has to poll while a scan runs. `wake` is `None` in tests.
+struct Out {
+    tx: Sender<CollectorMsg>,
+    wake: Option<egui::Context>,
+    stop: Arc<AtomicBool>, // the handle was dropped — abandon the scan at the next schema
+}
+
+impl Out {
+    fn send(&self, m: CollectorMsg) {
+        if self.tx.send(m).is_ok()
+            && let Some(ctx) = &self.wake
+        {
+            ctx.request_repaint();
+        }
+    }
+}
+
+/// Spawn the collector worker for `params` with initial `settings`, writing into `shared`;
+/// `wake` is the UI context its messages wake (`None` in tests).
 pub(crate) fn start(
     params: ConnParams,
     settings: CollectorSettings,
     shared: Arc<SharedStore>,
+    wake: Option<egui::Context>,
 ) -> CollectorHandle {
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<CollectorCmd>();
     let (msg_tx, msg_rx) = std::sync::mpsc::channel::<CollectorMsg>();
-    std::thread::spawn(move || run(params, settings, shared, cmd_rx, msg_tx));
+    let stop = Arc::new(AtomicBool::new(false));
+    let out = Out {
+        tx: msg_tx,
+        wake,
+        stop: Arc::clone(&stop),
+    };
+    std::thread::spawn(move || run(params, settings, shared, cmd_rx, out));
     CollectorHandle {
         cmd: cmd_tx,
         rx: msg_rx,
+        stop,
     }
 }
 
@@ -116,7 +146,7 @@ fn run(
     mut settings: CollectorSettings,
     shared: Arc<SharedStore>,
     cmd_rx: Receiver<CollectorCmd>,
-    msg_tx: Sender<CollectorMsg>,
+    out: Out,
 ) {
     let mut stopped = !settings.enabled;
     let mut asleep = false; // idle sleep (reported separately from `stopped`)
@@ -125,12 +155,12 @@ fn run(
     let mut last_activity = Instant::now(); // a connect counts as activity → first scan runs
     let mut last_scan: Option<Instant> = None; // None = a scan is due now (first run / after Resume)
     if stopped {
-        let _ = msg_tx.send(CollectorMsg::Status(CollectorStatus {
+        out.send(CollectorMsg::Status(CollectorStatus {
             stopped: true,
             ..Default::default()
         }));
         // the status text points at the log for the stop reason — so the log must carry one
-        let _ = msg_tx.send(CollectorMsg::Log(LogLine {
+        out.send(CollectorMsg::Log(LogLine {
             time: now_hms(),
             text: "stopped: scanning is disabled for this connection".to_owned(),
         }));
@@ -150,7 +180,7 @@ fn run(
                             &settings,
                             &shared,
                             &mut fingerprints,
-                            &msg_tx,
+                            &out,
                             &mut last_objects
                         ),
                         Outcome::Stopped
@@ -179,7 +209,7 @@ fn run(
                     &settings,
                     &shared,
                     &mut fingerprints,
-                    &msg_tx,
+                    &out,
                     &mut last_objects,
                 ) {
                     Outcome::Stopped => {
@@ -195,11 +225,11 @@ fn run(
         } else if !asleep {
             // just went idle → report the sleep once (drives the yellow chip), then wait for a ping
             asleep = true;
-            let _ = msg_tx.send(CollectorMsg::Status(CollectorStatus {
+            out.send(CollectorMsg::Status(CollectorStatus {
                 asleep: true,
                 ..Default::default()
             }));
-            let _ = msg_tx.send(CollectorMsg::Log(LogLine {
+            out.send(CollectorMsg::Log(LogLine {
                 time: now_hms(),
                 text: "asleep: no user activity; scans resume on activity".to_owned(),
             }));
@@ -211,11 +241,11 @@ fn run(
                 match cmd {
                     CollectorCmd::Pause => {
                         stopped = true;
-                        let _ = msg_tx.send(CollectorMsg::Status(CollectorStatus {
+                        out.send(CollectorMsg::Status(CollectorStatus {
                             stopped: true,
                             ..Default::default()
                         }));
-                        let _ = msg_tx.send(CollectorMsg::Log(LogLine {
+                        out.send(CollectorMsg::Log(LogLine {
                             time: now_hms(),
                             text: "stopped: disabled manually".to_owned(),
                         }));
@@ -243,14 +273,9 @@ fn scan(
     settings: &CollectorSettings,
     shared: &Arc<SharedStore>,
     fingerprints: &mut HashMap<String, String>,
-    msg_tx: &Sender<CollectorMsg>,
+    out: &Out,
     last_objects: &mut usize,
 ) -> Outcome {
-    // announce the scan started (keep the previously-known object count visible)
-    let _ = msg_tx.send(CollectorMsg::Status(CollectorStatus {
-        running: true,
-        ..Default::default()
-    }));
     let started = Instant::now();
 
     // fresh session per scan — we never hold an idle connection between scans; a full catalog scan
@@ -258,7 +283,7 @@ fn scan(
     let mut client = match connect_session_with_timeout(params, 0) {
         Ok(c) => c,
         Err(e) => {
-            fail(msg_tx, e);
+            fail(out, e);
             return Outcome::Stopped;
         }
     };
@@ -267,7 +292,7 @@ fn scan(
     let all_schemas = match list_schemas(&mut client) {
         Ok(s) => s,
         Err(e) => {
-            fail(msg_tx, e);
+            fail(out, e);
             return Outcome::Stopped;
         }
     };
@@ -285,12 +310,12 @@ fn scan(
     let total = match count_meta_rows(&mut client, &monitored) {
         Ok(n) => n,
         Err(e) => {
-            fail(msg_tx, e);
+            fail(out, e);
             return Outcome::Stopped;
         }
     };
     if total > settings.budget {
-        let _ = msg_tx.send(CollectorMsg::Status(CollectorStatus {
+        out.send(CollectorMsg::Status(CollectorStatus {
             stopped: true,
             last_error: Some(format!(
                 "catalog too large: {total} objects+attributes > budget {}",
@@ -298,7 +323,7 @@ fn scan(
             )),
             ..Default::default()
         }));
-        let _ = msg_tx.send(CollectorMsg::Log(LogLine {
+        out.send(CollectorMsg::Log(LogLine {
             time: now_hms(),
             text: format!(
                 "stopped: {total} objects+attributes exceeds budget {} — adjust the budget or the monitored schemas, then Enable scan",
@@ -312,7 +337,7 @@ fn scan(
     let fps = match schema_fingerprints(&mut client, &monitored) {
         Ok(m) => m,
         Err(e) => {
-            fail(msg_tx, e);
+            fail(out, e);
             return Outcome::Stopped;
         }
     };
@@ -329,6 +354,9 @@ fn scan(
     // pull the full object+column set for each changed schema (skip a schema on a transient error)
     let mut fresh: Vec<(String, Vec<MetaObjRow>)> = Vec::with_capacity(changed.len());
     for schema in &changed {
+        if out.stop.load(Ordering::Relaxed) {
+            return Outcome::Done; // the app dropped the handle (disconnect): no orphan scan
+        }
         match scan_schema(&mut client, schema) {
             Ok(rows) => {
                 let mapped = rows
@@ -411,8 +439,8 @@ fn scan(
     }
 
     *last_objects = count;
-    // back to idle (active, between scans) — clears the `running` flag
-    let _ = msg_tx.send(CollectorMsg::Status(CollectorStatus::default()));
+    // back to the plain active status (clears a previous asleep / stopped)
+    out.send(CollectorMsg::Status(CollectorStatus::default()));
     // one heartbeat line per scan (≈ once per cooldown): a changed-schema summary, or a terse
     // "no changes" so the log visibly confirms the scanner is alive on its interval
     let text = if changed.is_empty() {
@@ -430,7 +458,7 @@ fn scan(
             started.elapsed().as_millis()
         )
     };
-    let _ = msg_tx.send(CollectorMsg::Log(LogLine {
+    out.send(CollectorMsg::Log(LogLine {
         time: now_hms(),
         text,
     }));
@@ -440,13 +468,13 @@ fn scan(
 /// Report a failed scan (connect/query error) without panicking: park the scanner (the caller
 /// returns [`Outcome::Stopped`]) with the error on the status and the reason as the last
 /// activity-log line. The user resumes via the toolbar Enable scan, which rescans immediately.
-fn fail(msg_tx: &Sender<CollectorMsg>, e: String) {
-    let _ = msg_tx.send(CollectorMsg::Status(CollectorStatus {
+fn fail(out: &Out, e: String) {
+    out.send(CollectorMsg::Status(CollectorStatus {
         stopped: true,
         last_error: Some(e.clone()),
         ..Default::default()
     }));
-    let _ = msg_tx.send(CollectorMsg::Log(LogLine {
+    out.send(CollectorMsg::Log(LogLine {
         time: now_hms(),
         text: format!("stopped: scan failed: {e}"),
     }));

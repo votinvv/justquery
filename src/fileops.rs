@@ -71,17 +71,29 @@ impl JustQueryApp {
             self.apply_meta_edits();
             return;
         }
+        // a settings section tab: write settings.json and apply the section at once
+        if self.is_settings_tab() {
+            self.save_settings_tab();
+            return;
+        }
         let has_path = self.cur().and_then(|t| t.path.as_ref()).is_some();
         if !has_path {
             self.save_active_as();
             return;
         }
         let mut err = None;
-        if let Some(t) = self.cur_mut()
-            && let Some(d) = t.doc_mut()
-            && let Err(e) = d.save(None)
-        {
-            err = Some(format!("Save failed: {e}"));
+        if let Some(t) = self.cur_mut() {
+            // a background search holds a snapshot of the file's mapping, and Windows refuses
+            // to replace a mapped file (sharing violation): stop the search, then save —
+            // retrying briefly while its thread lets the mapping go
+            if let Some(rp) = &t.proc {
+                rp.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Some(d) = t.doc_mut()
+                && let Err(e) = save_with_retry(d)
+            {
+                err = Some(format!("Save failed: {e}"));
+            }
         }
         if let Some(e) = err {
             self.error_modal = Some(e);
@@ -91,11 +103,6 @@ impl JustQueryApp {
     /// Save the active tab under a new path chosen in the native dialog. Pages without a text
     /// document (connection form, About, …) have no Save-As target and are a no-op.
     pub(crate) fn save_active_as(&mut self) {
-        // a connection tab's "Save As" exports the connection to a chosen `.conn` file
-        if self.is_connection_tab() {
-            self.export_active_conn();
-            return;
-        }
         if !self.cur().is_some_and(|t| t.is_editor()) {
             return; // non-document pages: nothing to "Save As"
         }
@@ -119,6 +126,22 @@ impl JustQueryApp {
         }
         if let Some(e) = err {
             self.error_modal = Some(e);
+        }
+    }
+}
+
+/// `Document::save` with a short retry on Windows' sharing violation: a just-cancelled search
+/// thread may still hold the file mapped for a few milliseconds.
+fn save_with_retry(d: &mut crate::doc::Document) -> std::io::Result<()> {
+    const SHARING_VIOLATION: i32 = 32;
+    let mut attempt = 0;
+    loop {
+        match d.save(None) {
+            Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) && attempt < 10 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            r => return r,
         }
     }
 }

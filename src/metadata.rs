@@ -6,9 +6,8 @@
 
 use crate::theme::p;
 use crate::widgets::{
-    close_x, empty_hint, manager_row, qbtn_off_sm, qbtn_sm, select_click, style_scrollbar, subbar,
+    empty_hint, manager_row, qbtn_off_sm, qbtn_sm, select_click, style_scrollbar, subbar,
 };
-use crate::TABBAR_H;
 use crate::{ic, JustQueryApp, LeftPanel, Tab, TabKind};
 
 /// Icon glyph for an object-type folder / its leaf objects.
@@ -23,7 +22,7 @@ fn kind_icon(kind: &str) -> &'static str {
     }
 }
 use eframe::egui;
-use egui::{Align, Layout, Margin, RichText};
+use egui::{Margin, RichText};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
@@ -70,7 +69,6 @@ impl Default for CollectorSettings {
 /// Status the collector reports (drives the status-bar indicator + the manager modal).
 #[derive(Clone, Default)]
 pub(crate) struct CollectorStatus {
-    pub running: bool, // a scan is in progress right now
     pub stopped: bool, // parked (user-disabled or over budget) — resumes only via Enable scan
     pub asleep: bool,  // idle-paused: no user activity, sleeping until the next ping
     /// Last scan failure (a failed scan parks the scanner, so it arrives with `stopped`);
@@ -162,14 +160,28 @@ impl JustQueryApp {
             p.clone(),
             8000,
             std::time::Duration::from_secs(settings.idle.max(30)),
+            self.egui_ctx.clone(),
         ));
-        self.collector = Some(crate::meta_collector::start(p, settings, shared));
+        self.collector = Some(crate::meta_collector::start(
+            p,
+            settings,
+            shared,
+            self.egui_ctx.clone(),
+        ));
     }
 
     /// Stop both workers and drop the in-memory metadata (on disconnect / before reconnect).
     pub(crate) fn stop_meta_actors(&mut self) {
         self.collector = None; // Drop sends Shutdown
         self.details = None;
+        // a tab still waiting for the details worker would wait forever
+        for t in &mut self.tabs {
+            if let Some(m) = t.meta_mut()
+                && matches!(m.state, MetaState::Loading(_))
+            {
+                m.state = MetaState::Failed("disconnected before the columns arrived".to_owned());
+            }
+        }
         self.meta_store = std::sync::Arc::new(SharedStore::default());
         self.meta_view = MetaStore::default();
         self.meta_view_gen = 0;
@@ -204,7 +216,7 @@ impl JustQueryApp {
     }
 
     /// Drain both workers' channels: collector → store/status/log, details → the waiting tabs.
-    pub(crate) fn poll_metadata(&mut self, ctx: &egui::Context) {
+    pub(crate) fn poll_metadata(&mut self) {
         use crate::meta_collector::CollectorMsg;
         use crate::meta_details::DetailsErr;
         // --- collector --- (store is shared memory now; the channel only carries status + log)
@@ -270,15 +282,7 @@ impl JustQueryApp {
                 };
             }
         }
-        // keep polling while a scan runs or a tab is loading — at ~10 Hz, not every frame
-        if self.collector_status.running
-            || self
-                .tabs
-                .iter()
-                .any(|t| matches!(t.meta().map(|m| &m.state), Some(MetaState::Loading(_))))
-        {
-            crate::request_poll(ctx);
-        }
+        // no polling: both workers wake the UI themselves whenever they send a message
     }
 
     /// Open (or focus) a metadata tab for an object, kicking off its attribute fetch for relations.
@@ -328,117 +332,81 @@ impl JustQueryApp {
             return;
         }
         let connected = self.connected;
-        let mut close_panel = false;
         let mut refresh = false;
         let mut open_obj: Option<(String, String, String)> = None;
         // "new data": the live store has been written since we snapshotted the view — this is
         // the only case Refresh has anything to pull, so it gates the button below
         let stale = self.meta_store.generation() != self.meta_view_gen;
-        let saved_style = crate::widgets::hush_resize_line(ui);
-        egui::Panel::left("left_panel")
-            .resizable(true)
-            .default_size(220.0)
-            // min width fits the header title + × (matches the Connection Manager dock)
-            .size_range(196.0..=460.0)
-            .show_separator_line(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(p().panel2)
-                    .inner_margin(Margin::ZERO),
-            )
-            .show(ui, |ui| {
+        let closed = crate::widgets::manager_dock(ui, "Metadata Manager", |ui| {
+            // toolbar: schema dropdown (left) + Refresh — built on the SAME `subbar` scaffold as
+            // the Connection Manager so the two docks are pixel-identical chrome siblings.
+            subbar(ui, "meta_toolbar", crate::CHROME_GUTTER as i8, |ui| {
                 ui.style_mut().visuals.override_text_color = None;
-                egui::Panel::top("meta_header")
-                    .exact_size(TABBAR_H)
-                    .show_separator_line(false)
-                    .frame(egui::Frame::new().fill(p().panel2).inner_margin(Margin {
-                        left: crate::DOCK_TITLE_INDENT as i8,
-                        right: crate::CHROME_GUTTER as i8,
-                        // centre in the full row to line up with the tab labels (same TABBAR_H)
-                        top: 0,
-                        bottom: 0,
-                    }))
-                    .show(ui, |ui| {
-                        ui.horizontal_centered(|ui| {
-                            // the dock can't be narrowed past this title (size_range), so it always fits
-                            ui.label(RichText::new("Metadata Manager").size(13.0).color(p().text));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if close_x(ui, "Close panel") {
-                                    close_panel = true;
-                                }
-                            });
-                        });
-                    });
-                // toolbar: schema dropdown (left) + Refresh — built on the SAME `subbar` scaffold as
-                // the Connection Manager so the two docks are pixel-identical chrome siblings.
-                subbar(ui, "meta_toolbar", crate::CHROME_GUTTER as i8, |ui| {
-                    ui.style_mut().visuals.override_text_color = None;
-                    // Refresh (left), then the schema dropdown filling the rest of the row.
-                    // Live only while a newer scan is waiting in the store — with nothing
-                    // new to pull the refresh would be a no-op, so the button is dimmed.
-                    if connected && stale {
-                        if qbtn_sm(
-                            ui,
-                            ic::REFRESH,
-                            p().text,
-                            "Refresh tree (new data available)",
-                        )
-                        .clicked()
-                        {
-                            refresh = true;
-                        }
-                    } else if connected {
-                        qbtn_off_sm(ui, ic::REFRESH, "Refresh (no new data)");
-                    } else {
-                        qbtn_off_sm(ui, ic::REFRESH, "Refresh (connect first)");
-                    }
-                    // schema dropdown — fills the remaining width so the panel shrinks to
-                    // the same minimum as the Database Manager; disabled with no connection
-                    let schemas = self.meta_view.schemas.clone();
-                    let cur = self
-                        .meta_schema_sel
-                        .as_ref()
-                        .and_then(|s| schemas.iter().position(|x| x == s));
-                    let w = ui.available_width().max(60.0);
-                    // BODY_SIZE (13), like every other combo/field — the schema name then
-                    // centres on the same line as the Refresh glyph and matches the tree rows
-                    // below (12pt used to read a hair low next to them)
-                    if let Some(i) = crate::widgets::styled_combo(
+                // Refresh (left), then the schema dropdown filling the rest of the row.
+                // Live only while a newer scan is waiting in the store — with nothing
+                // new to pull the refresh would be a no-op, so the button is dimmed.
+                if connected && stale {
+                    if qbtn_sm(
                         ui,
-                        "meta_schema",
-                        w,
-                        crate::BODY_SIZE,
-                        connected && !schemas.is_empty(),
-                        cur,
-                        &schemas,
-                    ) {
-                        self.meta_schema_sel = schemas.get(i).cloned();
+                        ic::REFRESH,
+                        p().text,
+                        "Refresh tree (new data available)",
+                    )
+                    .clicked()
+                    {
+                        refresh = true;
                     }
-                });
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::new().fill(p().panel2).inner_margin(Margin {
-                        left: crate::CHROME_GUTTER as i8, // shared gutter (same as the Connection Manager)
-                        right: crate::CHROME_GUTTER as i8,
-                        top: crate::CHROME_GUTTER as i8, // 4px between the schema dropdown and the object tree
-                        bottom: 0,
-                    }))
-                    .show(ui, |ui| {
-                        crate::widgets::island_panel(ui, p().ivory, |ui| {
-                            ui.set_min_size(ui.available_size());
-                            // rows fill to the very frame; the border is redrawn ON TOP below, so
-                            // selection/hover runs edge-to-edge without a corner gap
-                            let clip = ui.max_rect();
-                            ui.set_clip_rect(clip);
-                            // Floating overlay bar: reserves no width, so rows fill edge-to-edge (the
-                            // accent reaches the frame) AND a bar appearing never reflows them — no
-                            // manager-window jitter (the bar floats on top, content width is fixed).
-                            crate::widgets::style_scrollbar_overlay(ui);
-                            open_obj = self.metadata_tree_body(ui, connected);
-                        });
-                    });
+                } else if connected {
+                    qbtn_off_sm(ui, ic::REFRESH, "Refresh (no new data)");
+                } else {
+                    qbtn_off_sm(ui, ic::REFRESH, "Refresh (connect first)");
+                }
+                // schema dropdown — fills the remaining width so the panel shrinks to
+                // the same minimum as the Database Manager; disabled with no connection
+                let schemas = self.meta_view.schemas.clone();
+                let cur = self
+                    .meta_schema_sel
+                    .as_ref()
+                    .and_then(|s| schemas.iter().position(|x| x == s));
+                let w = ui.available_width().max(60.0);
+                // BODY_SIZE (13), like every other combo/field — the schema name then
+                // centres on the same line as the Refresh glyph and matches the tree rows
+                // below (12pt used to read a hair low next to them)
+                if let Some(i) = crate::widgets::styled_combo(
+                    ui,
+                    "meta_schema",
+                    w,
+                    crate::BODY_SIZE,
+                    connected && !schemas.is_empty(),
+                    cur,
+                    &schemas,
+                ) {
+                    self.meta_schema_sel = schemas.get(i).cloned();
+                }
             });
-        ui.set_style(saved_style);
-        if close_panel {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(p().panel2).inner_margin(Margin {
+                    left: crate::CHROME_GUTTER as i8, // shared gutter (same as the Connection Manager)
+                    right: crate::CHROME_GUTTER as i8,
+                    top: crate::CHROME_GUTTER as i8, // 4px between the schema dropdown and the object tree
+                    bottom: 0,
+                }))
+                .show(ui, |ui| {
+                    crate::widgets::island_panel(ui, p().ivory, |ui| {
+                        ui.set_min_size(ui.available_size());
+                        // rows fill to the very frame; the border is redrawn ON TOP below, so
+                        // selection/hover runs edge-to-edge without a corner gap
+                        let clip = ui.max_rect();
+                        ui.set_clip_rect(clip);
+                        // Floating overlay bar: reserves no width, so rows fill edge-to-edge (the
+                        // accent reaches the frame) AND a bar appearing never reflows them — no
+                        // manager-window jitter (the bar floats on top, content width is fixed).
+                        crate::widgets::style_scrollbar_overlay(ui);
+                        open_obj = self.metadata_tree_body(ui, connected);
+                    });
+                });
+        });
+        if closed {
             self.left_panel = None;
         }
         if refresh {

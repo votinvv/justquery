@@ -149,13 +149,23 @@ fn cell_display(cell: Option<&str>) -> std::borrow::Cow<'_, str> {
 }
 
 /// Append one selected row to the TSV `out` — the cells at the given data columns, tab-separated.
-/// A NULL copies as an empty field (what a spreadsheet expects), never as the display dash.
+/// A NULL copies as an empty field (what a spreadsheet expects), never as the display dash. A
+/// value holding a tab, a line break or a quote is quoted the way spreadsheets read TSV —
+/// wrapped in double quotes, inner quotes doubled — so a multi-line cell pastes as ONE cell
+/// instead of splitting the row.
 fn copy_row(out: &mut String, row: &Row, cols: &[usize]) {
     for (i, &d) in cols.iter().enumerate() {
         if i > 0 {
             out.push('\t');
         }
-        out.push_str(row.cell(d).unwrap_or(""));
+        let v = row.cell(d).unwrap_or("");
+        if v.contains(['\t', '\n', '\r', '"']) {
+            out.push('"');
+            out.push_str(&v.replace('"', "\"\""));
+            out.push('"');
+        } else {
+            out.push_str(v);
+        }
     }
 }
 
@@ -249,8 +259,11 @@ pub(crate) fn result_grid<'r>(
     // first-page / incremental-fetch size: whole rows the grid shows alongside the h-bar groove
     let rows_fit = rows_fit(full.height());
 
-    // wheel/touchpad over the whole grid area
-    let d = vscroll::wheel_delta(ui, full);
+    // wheel/touchpad over the whole grid area; a mouse notch moves whole rows at once (see
+    // vscroll::intercept_notches) — sideways by the same step
+    vscroll::claim_notches(ui, full);
+    let n = vscroll::notches(ui, full);
+    let d = vscroll::wheel_delta(ui, full) + n * row_h;
     if d != Vec2::ZERO {
         offset.0 -= d.y as f64;
         offset.1 -= d.x as f64;
@@ -360,6 +373,9 @@ pub(crate) fn result_grid<'r>(
         let mut x = colx0;
         for (lidx, &d) in layout.iter().enumerate() {
             x += lwidths[lidx];
+            if x < data.left() + num_w - 3.0 || x > data.right() + 3.0 {
+                continue; // an edge scrolled out of view gets no widget
+            }
             let handle = Rect::from_min_max(
                 egui::pos2(x - 3.0, full.top()),
                 egui::pos2(x + 3.0, full.top() + header_h),
@@ -379,7 +395,8 @@ pub(crate) fn result_grid<'r>(
     }
 
     // --- cell selection (data area) + whole-row selection ("#" gutter) -----------------
-    let mut new_sel = sel;
+    // a selection carried over from another sheet / tab is valid only on this grid's shape
+    let mut new_sel = sel.filter(|s| s.ar.max(s.fr) < rows && s.ac.max(s.fc) < order.len());
     let mut copy = None;
     let mut clicked_row = None;
     let mut row_click: Option<(usize, bool, bool)> = None;
@@ -473,7 +490,8 @@ pub(crate) fn result_grid<'r>(
     );
 
     let dp = painter.with_clip_rect(data);
-    let first = row_at(offset.0).unwrap_or(0);
+    // the visible row window; past the last row there is nothing to draw (never "everything")
+    let first = row_at(offset.0).unwrap_or(rows);
     let last = row_at(offset.0 + data.height() as f64).map_or(rows, |r| (r + 1).min(rows));
     // right edge of the actual table (last column's right edge), clamped to the visible area: zebra,
     // row-selection AND the body row rules all stop here — never at the panel edge — so empty space to
@@ -584,6 +602,10 @@ pub(crate) fn result_grid<'r>(
     let mut x = colx0;
     for (lidx, &d) in layout.iter().enumerate() {
         let w = lwidths[lidx];
+        if x + w < data.left() + num_w || x > data.right() {
+            x += w; // scrolled out of view: no layout, no rules (the body culls the same way)
+            continue;
+        }
         if Some(lidx) == skip {
             hp.vline(
                 hp.round_to_pixel_center(x + w),
@@ -863,5 +885,27 @@ pub(crate) fn result_grid<'r>(
         sort_click,
         row_click,
         clear_rows,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tsv_copy_quotes_cells_with_tabs_line_breaks_and_quotes() {
+        let row = crate::Row::from_cells([
+            Some("plain"),
+            None,
+            Some("a\tb"),
+            Some("line1\nline2"),
+            Some("say \"hi\""),
+        ]);
+        let mut out = String::new();
+        copy_row(&mut out, &row, &[0, 1, 2, 3, 4]);
+        assert_eq!(
+            out,
+            "plain\t\t\"a\tb\"\t\"line1\nline2\"\t\"say \"\"hi\"\"\""
+        );
     }
 }

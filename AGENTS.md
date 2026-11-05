@@ -14,4 +14,7 @@ project: keep this file updated when a new rule is agreed on.
 5. **Discuss before editing.** Propose changes and talk through the sharp edges
    first; wait for an explicit go-ahead from the user before touching files.
 6. **Launch for a user test.** After making changes, build the app and launch it
-   so the user can test the result by hand.
+   so the user can test the result by hand. If an instance is already running,
+   close it first — the build cannot overwrite a running exe, and the user must
+   test the new build, not the old one. Then confirm the new instance is still
+   alive (process + window) before reporting the launch.

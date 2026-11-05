@@ -28,20 +28,25 @@ pub(crate) struct Highlighter<'a> {
     pub advance: &'a dyn Fn(&str, LexState) -> LexState,
 }
 
-/// Two-generation galley cache keyed by "state + line text".
+/// Two-generation galley cache keyed by "state + line text". A generation is bounded by
+/// entry COUNT and by the CHARACTERS it holds — a galley costs tens of bytes per glyph, so a
+/// dump with mile-long lines must not grow it by 8192 of them.
 #[derive(Default)]
 pub(crate) struct LineCache {
     cur: HashMap<String, std::sync::Arc<egui::Galley>>,
     prev: HashMap<String, std::sync::Arc<egui::Galley>>,
+    cur_chars: usize, // characters laid out in `cur` (its memory, roughly × 40)
 }
 
 impl LineCache {
     const CAP: usize = 8192;
+    const CHAR_CAP: usize = 1_500_000; // ≈ 60 MB of galleys per generation at most
 
     /// Clear both generations (on a theme switch the old font atlas is dead).
     pub fn clear(&mut self) {
         self.cur.clear();
         self.prev.clear();
+        self.cur_chars = 0;
     }
 
     pub fn get_or(
@@ -53,14 +58,17 @@ impl LineCache {
             return g.clone();
         }
         if let Some(g) = self.prev.remove(key) {
+            self.cur_chars += key.len();
             self.cur.insert(key.to_owned(), g.clone());
             return g;
         }
         let g = make();
-        if self.cur.len() >= Self::CAP {
+        if self.cur.len() >= Self::CAP || self.cur_chars >= Self::CHAR_CAP {
             std::mem::swap(&mut self.cur, &mut self.prev);
             self.cur.clear();
+            self.cur_chars = 0;
         }
+        self.cur_chars += key.len();
         self.cur.insert(key.to_owned(), g.clone());
         g
     }
@@ -153,6 +161,11 @@ impl LexCache {
 const PAD_L: f32 = crate::theme::TEXT_INSET; // gutter → text: the shared text inset (one knob in theme.rs)
 const GUT_R: f32 = crate::theme::GUTTER_PAD_R; // gutter right padding (number → divider)
 const GUT_L: f32 = crate::theme::GUTTER_PAD_L; // gutter left padding (edge → number)
+/// Air above the first line. Part of the CONTENT (it scrolls away with line 0, like VS Code's
+/// `editor.padding.top`), not a fixed inset — and every full-row band of line 0 (selection,
+/// active line, flash) stretches up over it, so there is never a bare strip between the band and
+/// the frame (a 2026-06 attempt at a fixed inset was reverted for exactly that strip).
+const PAD_T: f32 = crate::theme::SPACE_1;
 
 /// "Word character" class — shared by the editor and search.
 pub(crate) fn is_word(c: char) -> bool {
@@ -581,7 +594,7 @@ pub(crate) fn code_editor(ui: &mut egui::Ui, sheet: Rect, cx: EditorCtx) -> Edit
 
     // gutter geometry
     let n_lines = doc.line_count();
-    let digits = n_lines.to_string().len().max(3);
+    let digits = (n_lines.max(1).ilog10() as usize + 1).max(3);
     let gw = (char_w * digits as f32).ceil() + GUT_L + GUT_R;
     let text_left = sheet.left() + gw;
     let gutter_rect = Rect::from_min_max(sheet.min, egui::pos2(text_left, sheet.max.y));
@@ -648,7 +661,7 @@ pub(crate) fn code_editor(ui: &mut egui::Ui, sheet: Rect, cx: EditorCtx) -> Edit
     ui.painter().rect_filled(sheet, sheet_cr, p().field_bg);
     let n_lines = doc.line_count();
     let rh64 = rh as f64;
-    let content_h = n_lines as f64 * rh64;
+    let content_h = PAD_T as f64 + n_lines as f64 * rh64;
     let caret_galley = hl_line(doc, lex, line_cache, &hl, ed.caret.0, ui);
     // horizontal extent = the longest line in CHARACTERS × the monospace advance (chars, NOT bytes, which
     // over-count multibyte UTF-8 and tripped the h-scroll at half the width) + the left inset + a few px
@@ -678,8 +691,11 @@ pub(crate) fn code_editor(ui: &mut egui::Ui, sheet: Rect, cx: EditorCtx) -> Edit
     let hview = (inner.width() - clear) as f64;
     let rows_vis = (inner.height() / rh).ceil() as usize + 1;
 
-    // wheel/touchpad (including injected kinetics) — over the whole sheet, gutter included
-    let d = crate::vscroll::wheel_delta(ui, sheet);
+    // wheel/touchpad (including injected kinetics) — over the whole sheet, gutter included. A mouse
+    // notch is a whole number of rows (columns sideways), applied at once — no egui smoothing.
+    crate::vscroll::claim_notches(ui, sheet);
+    let n = crate::vscroll::notches(ui, sheet);
+    let d = crate::vscroll::wheel_delta(ui, sheet) + egui::vec2(n.x * char_w, n.y * rh);
     if d != egui::Vec2::ZERO {
         ed.scroll_y -= d.y as f64;
         ed.scroll_x -= d.x as f64;
@@ -688,12 +704,14 @@ pub(crate) fn code_editor(ui: &mut egui::Ui, sheet: Rect, cx: EditorCtx) -> Edit
 
     let want_scroll = std::mem::take(&mut ed.scroll_to_caret);
     if want_scroll {
-        // vertically: keep the caret line within the usable area (clear of the overlay h-bar)
+        // vertically: keep the caret line within the usable area (clear of the overlay h-bar).
+        // `cy` excludes the top pad, so scrolling UP to a line leaves the pad's worth of air above
+        // it (and line 0 lands at scroll 0 — the pad itself stays in view).
         let cy = ed.caret.0 as f64 * rh64;
         if cy < ed.scroll_y {
             ed.scroll_y = cy;
-        } else if cy + rh64 > ed.scroll_y + vview {
-            ed.scroll_y = cy + rh64 - vview;
+        } else if cy + PAD_T as f64 + rh64 > ed.scroll_y + vview {
+            ed.scroll_y = cy + PAD_T as f64 + rh64 - vview;
         }
         // horizontally: keep the caret 3 characters clear of the edges (and the overlay v-bar)
         let cx = (PAD_L
@@ -723,10 +741,22 @@ pub(crate) fn code_editor(ui: &mut egui::Ui, sheet: Rect, cx: EditorCtx) -> Edit
     // to physical pixels — the font's line height is fractional, and without snapping each line
     // crossed a pixel boundary at its own moment (a "wave" during slow scrolling)
     let ppp = ectx.pixels_per_point() as f64;
-    let top64 = inner.top() as f64;
+    let top64 = inner.top() as f64 + PAD_T as f64; // y of line 0 at scroll 0 (below the top pad)
     let line_y = move |line: usize| -> f32 {
         let y = top64 + line as f64 * rh64 - sy;
         ((y * ppp).round() / ppp) as f32
+    };
+    // Full-row bands (selection, active line, flash) run from a line's snapped top to the NEXT
+    // line's snapped top — never `y + rh`: the row height is fractional, so that bottom lands
+    // between pixels and the bands alternate 1px gaps and overlaps (stripes on select-all). Line
+    // 0's band also covers the top pad.
+    let band_top = move |line: usize| -> f32 {
+        let y = line_y(line);
+        if line == 0 {
+            y - PAD_T
+        } else {
+            y
+        }
     };
     let ox = (inner.left() as f64 + PAD_L as f64 - sx) as f32; // x of column zero
 
@@ -737,7 +767,7 @@ pub(crate) fn code_editor(ui: &mut egui::Ui, sheet: Rect, cx: EditorCtx) -> Edit
     }
     if let Some(pp) = resp.interact_pointer_pos() {
         // the line in f64 (exact at any depth in the file), the column by local pixel
-        let line_f = ((pp.y - inner.top()) as f64 + sy) / rh64;
+        let line_f = ((pp.y - inner.top() - PAD_T) as f64 + sy) / rh64;
         let line = (line_f.max(0.0) as usize).min(n_lines - 1);
         let pressed = ui.input(|i| i.pointer.primary_pressed());
         if resp.double_clicked() || pressed || resp.dragged() {
@@ -759,12 +789,13 @@ pub(crate) fn code_editor(ui: &mut egui::Ui, sheet: Rect, cx: EditorCtx) -> Edit
 
     // ---- lines ----
     let pt = ui.painter().with_clip_rect(inner);
-    let first = (sy / rh64).floor().max(0.0) as usize;
+    let first = ((sy - PAD_T as f64) / rh64).floor().max(0.0) as usize;
     let last = (first + rows_vis).min(n_lines.saturating_sub(1));
     let (sa, sb) = ed.sel();
 
     for line in first..=last {
         let y = line_y(line);
+        let (y0, y1) = (band_top(line), line_y(line + 1)); // the full-row band of this line
         let llen = doc.line_length(line); // O(1) from cache — no line clone (hl_line reads it itself)
 
         // accent flash of the line with a formatting error (fades out)
@@ -775,10 +806,7 @@ pub(crate) fn code_editor(ui: &mut egui::Ui, sheet: Rect, cx: EditorCtx) -> Edit
             let k = (1.0 - age / 2.4).clamp(0.0, 1.0);
             let col = crate::theme::tint(p().field_bg, p().danger, 0.10 + 0.35 * k);
             pt.rect_filled(
-                Rect::from_min_max(
-                    egui::pos2(inner.left(), y),
-                    egui::pos2(inner.right(), y + rh),
-                ),
+                Rect::from_min_max(egui::pos2(inner.left(), y0), egui::pos2(inner.right(), y1)),
                 CornerRadius::ZERO,
                 col,
             );
@@ -798,10 +826,7 @@ pub(crate) fn code_editor(ui: &mut egui::Ui, sheet: Rect, cx: EditorCtx) -> Edit
                 CornerRadius::ZERO
             };
             pt.rect_filled(
-                Rect::from_min_max(
-                    egui::pos2(inner.left(), y),
-                    egui::pos2(inner.right(), y + rh),
-                ),
+                Rect::from_min_max(egui::pos2(inner.left(), y0), egui::pos2(inner.right(), y1)),
                 cr,
                 p().active_line,
             );
@@ -820,7 +845,7 @@ pub(crate) fn code_editor(ui: &mut egui::Ui, sheet: Rect, cx: EditorCtx) -> Edit
             let x1 = x_of(s1) + extra;
             if x1 > x0 || cont {
                 pt.rect_filled(
-                    Rect::from_min_max(egui::pos2(x0, y), egui::pos2(x1, y + rh)),
+                    Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1)),
                     CornerRadius::ZERO,
                     p().editor_sel,
                 );
@@ -831,7 +856,7 @@ pub(crate) fn code_editor(ui: &mut egui::Ui, sheet: Rect, cx: EditorCtx) -> Edit
             for &(c0, len) in hls {
                 let (x0, x1) = (x_of(c0), x_of(c0 + len));
                 pt.rect_filled(
-                    Rect::from_min_max(egui::pos2(x0, y), egui::pos2(x1, y + rh)),
+                    Rect::from_min_max(egui::pos2(x0, y), egui::pos2(x1, y1)),
                     CornerRadius::ZERO,
                     p().find_hl,
                 );
@@ -938,8 +963,8 @@ pub(crate) fn code_editor(ui: &mut egui::Ui, sheet: Rect, cx: EditorCtx) -> Edit
     let painter = ui.painter();
     painter.rect_filled(gutter_rect, gutter_cr, p().gutter);
     if !ed.has_sel() {
-        let y = line_y(caret_line);
-        if y + rh > sheet.top() && y < sheet.bottom() {
+        let (y0, y1) = (band_top(caret_line), line_y(caret_line + 1));
+        if y1 > sheet.top() && y0 < sheet.bottom() {
             let cr = if caret_line == 0 {
                 CornerRadius {
                     nw: r,
@@ -952,8 +977,8 @@ pub(crate) fn code_editor(ui: &mut egui::Ui, sheet: Rect, cx: EditorCtx) -> Edit
             };
             painter.with_clip_rect(gutter_rect).rect_filled(
                 Rect::from_min_max(
-                    egui::pos2(gutter_rect.left(), y),
-                    egui::pos2(gutter_rect.right(), y + rh),
+                    egui::pos2(gutter_rect.left(), y0),
+                    egui::pos2(gutter_rect.right(), y1),
                 ),
                 cr,
                 p().active_line,
@@ -963,7 +988,7 @@ pub(crate) fn code_editor(ui: &mut egui::Ui, sheet: Rect, cx: EditorCtx) -> Edit
     let gp = painter.with_clip_rect(gutter_rect);
     for line in first..=last {
         let y = line_y(line);
-        if y + rh < sheet.top() || y > sheet.bottom() {
+        if line_y(line + 1) < sheet.top() || y > sheet.bottom() {
             continue;
         }
         gp.text(

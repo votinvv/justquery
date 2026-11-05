@@ -10,7 +10,7 @@
 //!   2. The accent moved from PostgreSQL blue to CORAL — it now matches the app logo. Blue
 //!      survives as a wink in `syn_fn` (functions in SQL highlight). Accent is still used
 //!      ONLY for meaning: primary action, selection, focus, caret, links. Hover stays neutral.
-//!   3. Thin DBVis-style controls: unified 22px ([`CONTROL_H`] = [`BTN_H`] = [`FIELD_H`]).
+//!   3. Thin DBVis-style controls: unified 22px ([`CONTROL_H`] = [`FIELD_H`]).
 //!   4. Soft depth: subtle shadows on islands/menus/modals ([`island_shadow`]); a single 4px
 //!      corner radius for islands, controls and modals ([`RADIUS_ISLAND`] = [`RADIUS_CONTROL`]).
 //!   5. New semantic fields: `field_bg`, `accent_hi`, `accent_press`, `accent_soft`,
@@ -35,7 +35,6 @@ pub struct Palette {
     // borders
     pub border: Color32,        // soft inner dividers
     pub border_strong: Color32, // THE canonical 1px frame
-    pub menu_border: Color32,
     pub divider: Color32,
     // text
     pub text: Color32,
@@ -54,13 +53,11 @@ pub struct Palette {
     pub acc_bg2: Color32,
     // status
     pub ok: Color32,
-    pub warn: Color32,
     pub danger: Color32,
     // scrollbars / grips
     pub scroll_dormant: Color32,
     pub scroll_hot: Color32,
     pub scroll_pressed: Color32,
-    pub grip_hot: Color32,
     // misc
     pub find_hl: Color32,
     pub gutter: Color32,
@@ -88,7 +85,6 @@ pub const LIGHT: Palette = Palette {
 
     border: Color32::from_rgb(0xdc, 0xd8, 0xd1),
     border_strong: Color32::from_rgb(0xc5, 0xbf, 0xb6),
-    menu_border: Color32::from_rgb(0xc5, 0xbf, 0xb6),
     divider: Color32::from_rgb(0xdc, 0xd8, 0xd1),
 
     text: Color32::from_rgb(0x2a, 0x27, 0x23),
@@ -107,13 +103,11 @@ pub const LIGHT: Palette = Palette {
     acc_bg2: Color32::from_rgb(0xdd, 0xd7, 0xcf),
 
     ok: Color32::from_rgb(0x61, 0x86, 0x3c),
-    warn: Color32::from_rgb(0xc2, 0x8a, 0x1a),
     danger: Color32::from_rgb(0xb7, 0x35, 0x2a),
 
     scroll_dormant: Color32::from_rgb(0xc9, 0xc4, 0xbb),
     scroll_hot: Color32::from_rgb(0xaf, 0xa9, 0xa0),
     scroll_pressed: Color32::from_rgb(0x9d, 0x97, 0x8d),
-    grip_hot: Color32::from_rgb(0xbc, 0xb6, 0xac),
 
     find_hl: Color32::from_rgba_premultiplied(0x8a, 0x6a, 0x14, 0x55),
     gutter: Color32::from_rgb(0xf1, 0xee, 0xe9), // = CHROME (panel): the two-colour pair, no third tone
@@ -141,7 +135,6 @@ pub const DARK: Palette = Palette {
 
     border: Color32::from_rgb(0x3a, 0x34, 0x2e),
     border_strong: Color32::from_rgb(0x45, 0x3e, 0x37),
-    menu_border: Color32::from_rgb(0x45, 0x3e, 0x37),
     divider: Color32::from_rgb(0x3a, 0x34, 0x2e),
 
     text: Color32::from_rgb(0xd5, 0xce, 0xc3),
@@ -160,14 +153,12 @@ pub const DARK: Palette = Palette {
     acc_bg2: Color32::from_rgb(0x3b, 0x35, 0x2e),
 
     ok: Color32::from_rgb(0x9d, 0xbe, 0x7b),
-    warn: Color32::from_rgb(0xd6, 0xa6, 0x5a),
     danger: Color32::from_rgb(0xe2, 0x62, 0x5a),
 
     // dimmed (with auto-hide they appear rarely and should not glare)
     scroll_dormant: Color32::from_rgb(0x45, 0x3e, 0x36),
     scroll_hot: Color32::from_rgb(0x52, 0x4a, 0x41),
     scroll_pressed: Color32::from_rgb(0x5f, 0x56, 0x4c),
-    grip_hot: Color32::from_rgb(0x4a, 0x42, 0x39),
 
     find_hl: Color32::from_rgba_premultiplied(58, 41, 15, 64),
     gutter: Color32::from_rgb(0x1f, 0x1b, 0x18), // = CHROME (panel): the two-colour pair, no third tone
@@ -211,7 +202,7 @@ pub fn current_theme() -> AppTheme {
 }
 
 /// Switch theme at runtime and re-apply the egui style. Persisting the choice is the
-/// caller's job (`save_theme` in main.rs).
+/// caller's job (`Settings::set_app_theme` + `save` in main.rs).
 pub fn set_theme(ctx: &egui::Context, t: AppTheme) {
     DARK_MODE.store(matches!(t, AppTheme::Dark), Ordering::Relaxed);
     apply(ctx, p());
@@ -234,7 +225,6 @@ pub const TABBAR_H: f32 = CONTROL_H;
 /// The visible icon row (square buttons) = `CONTROL_H` = 22px — like the tabs/headers and the app
 /// buttons. Change the content height in one place (`CONTROL_H`) and the whole layer shifts.
 pub const SUBBAR_H: f32 = CHROME_GUTTER + CONTROL_H;
-pub const DIAG_BOXES: bool = false;
 /// Proportional UI text size (body): tabs, buttons, list rows, status bar, form labels. The single
 /// source for the `13.0` that ~9 sites used as a literal.
 pub const BODY_SIZE: f32 = 13.0;
@@ -263,8 +253,6 @@ pub const HEADING_SIZE: f32 = 18.0;
 // fields, combos, menu rows — is exactly this tall, radius RADIUS_CONTROL.
 // 22px — compact controls (the shared value across both projects).
 pub const CONTROL_H: f32 = 22.0;
-/// Alias of [`CONTROL_H`] (v2.2 merged the button height into the unified control height).
-pub const BTN_H: f32 = CONTROL_H;
 /// Alias of [`CONTROL_H`] (v2.2 merged the field height into the unified control height).
 pub const FIELD_H: f32 = CONTROL_H;
 

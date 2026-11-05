@@ -40,11 +40,6 @@ impl JustQueryApp {
     /// the staged settings — so the body carries no buttons. Disabled wholesale when the connection
     /// is broken (nothing to manage on a dead collector).
     pub(crate) fn scan_tab(&mut self, ui: &mut egui::Ui) {
-        // keep waking the UI so background scans (arriving on the worker's own timer) are drained
-        // and shown without needing input
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(500));
-
         // staged edits applied after the closures (avoid borrowing self twice)
         let mut set_schemas: Option<Option<Vec<String>>> = None;
         let st = self.collector_status.clone();
@@ -436,8 +431,15 @@ impl JustQueryApp {
 /// A right-aligned numeric text field. Shows `value`, lets the user type a new one (parsed and
 /// clamped to `min..=max`), and snaps back to the clamped value on blur. The in-progress text is
 /// kept in egui temp memory keyed by `key`, so typing isn't fought by the live value each frame.
-fn num_field(ui: &mut egui::Ui, key: &str, size: Vec2, value: u64, min: u64, max: u64) -> u64 {
-    let id = Id::unique(("scan_num", key));
+pub(crate) fn num_field(
+    ui: &mut egui::Ui,
+    key: &str,
+    size: Vec2,
+    value: u64,
+    min: u64,
+    max: u64,
+) -> u64 {
+    let id = Id::unique(("num_field", key));
     let mut buf = ui
         .data_mut(|d| d.get_temp::<String>(id))
         .unwrap_or_default();

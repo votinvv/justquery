@@ -1,4 +1,4 @@
-# JustQuery icons — an Ionicons-based set (32 glyphs)
+# JustQuery icons — an Ionicons-based set (33 glyphs)
 
 Since 2026-06 the set is based on **Ionicons** (MIT) — thin lines. Source grid
 **512×512**, stroke **~32–48**, rounded caps/joins, colour — **currentColor**.
@@ -52,6 +52,7 @@ and the "name → codepoint" map is in `icons/codepoints.json`.
 | check | Inspect / Test connection | U+E91D |
 | save-as | Save As (floppy + "+") | U+E91E |
 | run-multi | toolbar: execute in separate sessions (filled) | U+E91F |
+| settings | toolbar: toggle Settings Manager; settings tabs (cog, hand-drawn to the Ionicons metrics) | U+E920 |
 
 ## Accent rules (from the design system)
 

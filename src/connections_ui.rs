@@ -4,17 +4,17 @@
 //! plumbing stay in [`crate::connections`].
 
 use crate::connections::{
-    conn_to_text, connect_client_probed, name_key, now_ms, parse_port, safe_name, save,
-    spawn_cancel, try_connect, ConnParams, Connection,
+    connect_client_probed, name_key, now_ms, parse_port, save, spawn_cancel, try_connect,
+    ConnParams, Connection,
 };
 use crate::theme::p;
 use crate::widgets::{
-    close_x, destructive_button_w, empty_hint, manager_row_fg, modal_header, primary_button,
+    destructive_button_w, empty_hint, manager_row_fg, modal_header, primary_button,
     primary_button_w, qbtn_off_sm, qbtn_sm, secondary_button_w, select_click, show_modal,
     style_scrollbar, subbar, uniform_button_width,
 };
 use crate::{ic, theme, JustQueryApp, PendingConn, Tab, TabKind};
-use crate::{SPACE_2, SPACE_3, SPACE_4, SPACE_5, TABBAR_H};
+use crate::{SPACE_2, SPACE_3, SPACE_4, SPACE_5};
 use eframe::egui;
 use egui::{Align, Layout, Margin, RichText};
 
@@ -40,19 +40,23 @@ fn conn_apply_form(dst: &mut Connection, src: &Connection) {
     dst.password = src.password.clone();
 }
 
+/// The whole connect attempt — TCP connect, TLS, authentication, the probe — gets this long
+/// before the app reports it as timed out and unblocks (only the TCP step has its own timeout).
+pub(crate) const CONNECT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// Cap on the per-tab form-undo depth (snapshots are small; the cap just bounds a long session).
 const CONN_UNDO_MAX: usize = 100;
 
-/// Why a connection form can't be saved yet: the name, or the host/port/database triple is
-/// empty. Shared by the settings-tab Save and by Connect from a dirty page (which saves first).
+/// Why a connection form can't be saved: a name is required (the manager lists by name), and a
+/// port, when given, must be a number. Host / database / user are checked when CONNECTING
+/// (`missing_fields_error`), so an incomplete connection may be saved and finished later — the
+/// `+` button already persists one with nothing but a name. Shared by the settings-tab Save
+/// and by Connect from an unsaved page (which saves first).
 fn conn_save_error(c: &Connection) -> Option<String> {
     if c.name.trim().is_empty() {
         return Some("Connection name is required.".to_owned());
     }
-    if c.host.trim().is_empty() || c.port.trim().is_empty() || c.db.trim().is_empty() {
-        return Some("Host, port and database are required.".to_owned());
-    }
-    None
+    parse_port(&c.port).err()
 }
 
 /// The required-fields pre-flight shared by Connect and Test Connection (`verb`: "connecting" /
@@ -145,20 +149,16 @@ impl JustQueryApp {
     /// with unsaved edits is SAVED by the connect itself: what you connect to becomes the saved
     /// state (so creating a connection and connecting at once persists it).
     pub(crate) fn connect_from_page(&mut self) {
+        if self.cur().is_some_and(|t| self.conn_unsaved(t)) {
+            self.save_conn_tab();
+            if self.cur().is_some_and(|t| self.conn_unsaved(t)) {
+                return; // the save failed (its modal says why) — nothing to connect to yet
+            }
+        }
+        // re-read the form: a first Save just stamped its id
         let Some(c) = self.cur().and_then(|t| t.conn().cloned()) else {
             return;
         };
-        if self.cur().is_some_and(|t| t.conn_dirty) {
-            if let Some(err) = conn_save_error(&c) {
-                self.error_modal = Some(err);
-                return;
-            }
-            self.commit_conn_tab();
-            if !self.persist_connections() {
-                self.mark_active_conn_dirty();
-                return;
-            }
-        }
         self.connect_connection(&c);
     }
 
@@ -167,14 +167,13 @@ impl JustQueryApp {
     /// connection) has nothing to undo: its form is read-only.
     pub(crate) fn conn_tab_undo(&mut self) {
         let idx = self.active_tab;
-        let (connected, active_id) = (self.connected, self.active_conn_id);
-        let mut applied = false;
+        let active_id = self.active_conn_id;
         if let Some(t) = self.tabs.get_mut(idx) {
             let TabKind::Connection(c) = &mut t.kind else {
                 return;
             };
-            if connected && active_id == Some(c.id) {
-                return; // the live connection's form is locked
+            if active_id == Some(c.id) {
+                return; // the active connection's form is locked (its server lost or not)
             }
             // force-close the open edit session first — in-progress typing is itself a step
             conn_step_session(
@@ -187,11 +186,7 @@ impl JustQueryApp {
             if let Some(prev) = t.conn_undo.pop() {
                 t.conn_redo.push(c.clone());
                 conn_apply_form(c, &prev);
-                applied = true;
             }
-        }
-        if applied {
-            self.reconcile_conn_dirty(idx);
         }
     }
 
@@ -200,16 +195,14 @@ impl JustQueryApp {
     /// unavailable) — the redo stack was cleared by the commit.
     pub(crate) fn conn_tab_redo(&mut self) {
         let idx = self.active_tab;
-        let (connected, active_id) = (self.connected, self.active_conn_id);
-        let mut applied = false;
+        let active_id = self.active_conn_id;
         if let Some(t) = self.tabs.get_mut(idx) {
             let TabKind::Connection(c) = &mut t.kind else {
                 return;
             };
-            if connected && active_id == Some(c.id) {
-                return; // the live connection's form is locked
+            if active_id == Some(c.id) {
+                return; // the active connection's form is locked (its server lost or not)
             }
-            let depth = t.conn_undo.len();
             conn_step_session(
                 &mut t.conn_session,
                 &mut t.conn_undo,
@@ -217,31 +210,10 @@ impl JustQueryApp {
                 c,
                 None,
             );
-            if t.conn_undo.len() > depth {
-                return; // the session commit consumed this press
-            }
             if let Some(next) = t.conn_redo.pop() {
                 t.conn_undo.push(c.clone());
                 conn_apply_form(c, &next);
-                applied = true;
             }
-        }
-        if applied {
-            self.reconcile_conn_dirty(idx);
-        }
-    }
-
-    /// After an undo/redo step on a connection page, recompute its dirty flag: clean when the
-    /// form is back at the persisted state (the `*` goes out), dirty otherwise.
-    fn reconcile_conn_dirty(&mut self, idx: usize) {
-        let differ = self.tabs.get(idx).and_then(|t| t.conn()).map(|c| {
-            match self.connections.iter().find(|s| s.id == c.id) {
-                Some(s) => conn_forms_differ(c, s),
-                None => true,
-            }
-        });
-        if let (Some(t), Some(d)) = (self.tabs.get_mut(idx), differ) {
-            t.conn_dirty = d;
         }
     }
 
@@ -258,9 +230,9 @@ impl JustQueryApp {
         self.pending_label = c.name.clone();
         // the resolved credentials each tab will open its own session connection from
         let params = ConnParams {
-            host: c.host.clone(),
-            port: c.port.clone(),
-            db: c.db.clone(),
+            host: c.host.trim().to_owned(),
+            port: c.port.trim().to_owned(),
+            db: c.db.trim().to_owned(),
             user,
             password: pass,
         };
@@ -324,6 +296,47 @@ impl JustQueryApp {
         self.pending_connect = None;
     }
 
+    /// Poll the in-flight main connect (its background thread) once per frame: a live client
+    /// switches the app's identity, an error (or the deadline) reports and drops the staged one.
+    pub(crate) fn poll_connect(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.connect_rx {
+            match rx.try_recv() {
+                Ok(Ok((client, pid, ssl))) => {
+                    self.connect_rx = None;
+                    self.finish_main_connect(ctx, client, pid, ssl);
+                }
+                Ok(Err(msg)) => {
+                    self.connect_rx = None;
+                    self.fail_main_connect(msg);
+                }
+                // ~10 Hz poll while waiting (a bare request_repaint would pin max FPS) — up to
+                // the deadline: only the TCP connect has a timeout of its own, so a server that
+                // accepted the socket but never finishes the handshake or answers the probe (a
+                // pooler out of server connections queues the client for minutes) would pin the
+                // overlay forever. The thread finishes on its own later and drops what it opened.
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    if self
+                        .connect_started
+                        .is_some_and(|s| s.elapsed() >= CONNECT_DEADLINE)
+                    {
+                        self.connect_rx = None;
+                        self.fail_main_connect(format!(
+                            "Connection attempt timed out after {} s: the server accepted the \
+                             connection but did not complete it.",
+                            CONNECT_DEADLINE.as_secs()
+                        ));
+                    } else {
+                        crate::request_poll(ctx);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.connect_rx = None;
+                    self.fail_main_connect("Connection thread stopped unexpectedly.".to_owned());
+                }
+            }
+        }
+    }
+
     /// Open a control connection in the background and route the outcome to `connect_rx`: parse the
     /// port, then connect and capture pid + ssl in ONE round-trip (the same `pg_stat_ssl` probe the
     /// Test-Connection dialog runs, reused so the Session tab can show the control connection's live
@@ -332,6 +345,7 @@ impl JustQueryApp {
     fn spawn_probe_connect(&mut self, p: ConnParams) {
         let (tx, rx) = std::sync::mpsc::channel();
         self.connect_rx = Some(rx);
+        self.connect_started = Some(std::time::Instant::now());
         std::thread::spawn(move || {
             let res = match parse_port(&p.port) {
                 Ok(port) => connect_client_probed(&p.host, port, &p.db, &p.user, &p.password),
@@ -366,6 +380,12 @@ impl JustQueryApp {
     /// preserved — only the in-flight statement is aborted.
     pub(crate) fn cancel_running_query(&mut self) {
         let Some(t) = self.cur_mut() else { return };
+        // a run still QUEUED behind the previous stream's close: Stop just drops it — the
+        // worker's close ladder owns the only CancelRequest that session should see
+        if t.pending_exec.take().is_some() {
+            t.recompute_running();
+            return;
+        }
         t.stop_requested = true; // the cancel's result is rendered as a red "Query cancelled" status
         let now = std::time::Instant::now();
         if t.stop_since.is_none() {
@@ -491,228 +511,175 @@ impl JustQueryApp {
         let mut do_delete = false; // toolbar trash → delete the selected connection(s)
         let mut sel_connect: Option<Connection> = None; // toolbar ▶ → connect to this one
         let mut sel_disconnect = false; // toolbar lightning → disconnect the active connection
-        let mut close_panel = false; // header × closes the dock
         let mut open_cid: Option<u64> = None; // connection to open on a double-click
                                               // Blank the resize line for this panel's ui (see widgets::hush_resize_line). The dock width
                                               // is shared by both managers via the common panel id "left_panel".
-        let saved_style = crate::widgets::hush_resize_line(ui);
-        egui::Panel::left("left_panel")
-            .resizable(true)
-            .default_size(220.0)
-            // min width fits the "Connection Manager" / "Metadata Manager" header + the × so the
-            // title is never clipped (we forbid narrowing instead of truncating)
-            .size_range(196.0..=460.0)
-            .show_separator_line(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(p().panel2)
-                    .inner_margin(Margin::ZERO),
-            )
-            .show(ui, |ui| {
-                ui.style_mut().visuals.override_text_color = None;
-                // header: same height as the tab bar, with a close × on the right
-                egui::Panel::top("dbmgr_header")
-                    .exact_size(TABBAR_H)
-                    .show_separator_line(false)
-                    .frame(egui::Frame::new().fill(p().panel2).inner_margin(Margin {
-                        left: crate::DOCK_TITLE_INDENT as i8,
-                        right: crate::CHROME_GUTTER as i8,
-                        // centre the title in the full row so it lines up with the tab labels
-                        // (which are vertically centred in the same TABBAR_H height)
-                        top: 0,
-                        bottom: 0,
-                    }))
-                    .show(ui, |ui| {
-                        ui.horizontal_centered(|ui| {
-                            // the dock can't be narrowed past this title (size_range below), so the
-                            // label always fits — no truncation needed. Same size/weight as the tab
-                            // labels (BODY_SIZE, regular) so title and tabs read as one chrome band.
-                            ui.label(
-                                RichText::new("Connection Manager")
-                                    .size(13.0)
-                                    .color(p().text),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if close_x(ui, "Close panel") {
-                                    close_panel = true;
+        let closed = crate::widgets::manager_dock(ui, "Connection Manager", |ui| {
+            // work-area toolbar — a chrome strip under the header: New "+", then the
+            // per-selection connection verbs ▶ Connect / lightning Disconnect (the same verbs
+            // and guards as the connection's settings page, scoped to the manager's selection
+            // instead of the active tab), then Delete. One uniform icon gap throughout — no
+            // group separators (the strip is small; grouping reads from the order itself).
+            // Export has no button here: it's the toolbar's Save As on the connection tab.
+            subbar(ui, "dbmgr_toolbar", crate::CHROME_GUTTER as i8, |ui| {
+                if qbtn_sm(ui, ic::PLUS, p().text, "New connection").clicked() {
+                    add = true;
+                }
+                // the verbs act on the SINGLE selected connection: a non-active one → ▶ is
+                // live (connect/switch); the active one → the lightning is live (disconnect).
+                // Multi/none selected or a connect in flight → both dim.
+                let sel: Option<Connection> = if self.conn_sel.len() == 1 {
+                    self.connections
+                        .iter()
+                        .find(|c| c.id == self.conn_sel[0])
+                        .cloned()
+                } else {
+                    None
+                };
+                let connecting = self.connect_rx.is_some();
+                if let Some(c) = &sel {
+                    let is_active = self.connected && self.active_conn_id == Some(c.id);
+                    if connecting {
+                        qbtn_off_sm(ui, ic::PLAY, "Connect (already connecting)");
+                    } else if is_active {
+                        qbtn_off_sm(ui, ic::PLAY, "Connect (this connection is already active)");
+                    } else if qbtn_sm(ui, ic::PLAY, p().ok, "Connect").clicked() {
+                        sel_connect = Some(c.clone());
+                    }
+                    if is_active {
+                        if qbtn_sm(ui, ic::STOP, p().danger, "Disconnect").clicked() {
+                            sel_disconnect = true;
+                        }
+                    } else {
+                        qbtn_off_sm(ui, ic::STOP, "Disconnect (this connection is not active)");
+                    }
+                } else {
+                    qbtn_off_sm(ui, ic::PLAY, "Connect (select one connection)");
+                    qbtn_off_sm(ui, ic::STOP, "Disconnect (select one connection)");
+                }
+                // Delete — never the connection that is LIVE right now: its session, the
+                // metadata actors and the status-bar identity chip (a link to its settings
+                // page) all point at it, so deleting it under a live session orphans the
+                // connection. Disconnect first, then delete.
+                let sel_has_active = self.connected
+                    && self
+                        .active_conn_id
+                        .is_some_and(|id| self.conn_sel.contains(&id));
+                if self.conn_sel.is_empty() {
+                    qbtn_off_sm(ui, ic::DELETE, "Delete (select a connection)");
+                } else if sel_has_active {
+                    qbtn_off_sm(
+                        ui,
+                        ic::DELETE,
+                        "Delete (disconnect the active connection first)",
+                    );
+                } else if qbtn_sm(ui, ic::DELETE, p().text, "Delete selected").clicked() {
+                    do_delete = true;
+                }
+            });
+            // list in a white island — only a left beige strip, so its top edge lines up
+            // with the editor sheet (both sit directly under the chrome rows)
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(p().panel2).inner_margin(Margin {
+                    left: crate::CHROME_GUTTER as i8, // single gutter (window edge)
+                    right: crate::CHROME_GUTTER as i8,
+                    top: crate::CHROME_GUTTER as i8, // 4px between the sub-toolbar and the data island
+                    bottom: 0,
+                }))
+                .show(ui, |ui| {
+                    let ids: Vec<u64> = self.connections.iter().map(|c| c.id).collect();
+                    let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+                    // white work-area island (connection list), vertically scrollable
+                    crate::widgets::island_panel(ui, p().ivory, |ui| {
+                        ui.set_min_size(ui.available_size());
+                        // rows fill to the very frame (no 1px inset gap) — the border is redrawn
+                        // ON TOP after the list, so edge-row fills never leave a corner gap
+                        let clip = ui.max_rect();
+                        ui.set_clip_rect(clip);
+                        // Floating overlay bar (see the Metadata Manager): reserves no width, so
+                        // rows fill edge-to-edge and a bar toggling never reflows them.
+                        crate::widgets::style_scrollbar_overlay(ui);
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 0.0; // tight rows — no gap between connections
+                                                                       // (id, name, dirty): a connection whose open settings tab
+                                                                       // carries unsaved edits reads "name *" — the tab-title
+                                                                       // convention, mirrored in the list
+                                let conns: Vec<(u64, String, bool)> = self
+                                    .connections
+                                    .iter()
+                                    .map(|c| {
+                                        let dirty = self.tabs.iter().any(|t| {
+                                            t.conn().is_some_and(|x| x.id == c.id)
+                                                && self.conn_unsaved(t)
+                                        });
+                                        (c.id, c.name.clone(), dirty)
+                                    })
+                                    .collect();
+                                if conns.is_empty() {
+                                    ui.add_space(crate::SPACE_2);
+                                    empty_hint(ui, "No connections.\nClick + to add.");
+                                }
+                                for (i, (cid, n, dirty)) in conns.iter().enumerate() {
+                                    let selected = self.conn_sel.contains(cid);
+                                    let label = if n.is_empty() {
+                                        "(unnamed)".to_owned()
+                                    } else if *dirty {
+                                        format!("{} *", n)
+                                    } else {
+                                        n.clone()
+                                    };
+                                    // shared manager row (icon + name); selected → tint. The
+                                    // live/active connection (its session is up) reads green — glyph + name.
+                                    let fg = if self.connected && self.active_conn_id == Some(*cid)
+                                    {
+                                        Some(p().ok)
+                                    } else {
+                                        None
+                                    };
+                                    let resp = manager_row_fg(
+                                        ui,
+                                        0.0,
+                                        ic::CONNECT,
+                                        label.as_str(),
+                                        selected,
+                                        fg,
+                                    );
+                                    // Double-click opens the settings tab. A plain click selects on
+                                    // PRESS (so the previous row's accent drops instantly, not after
+                                    // the whole button-hold); Ctrl/Shift multi-select on release.
+                                    // Renaming happens on the settings tab (Save), not in the list.
+                                    if resp.double_clicked() {
+                                        open_cid = Some(*cid);
+                                    } else if resp.is_pointer_button_down_on() && !ctrl && !shift {
+                                        select_click(
+                                            &mut self.conn_sel,
+                                            &mut self.conn_anchor,
+                                            &ids,
+                                            i,
+                                            false,
+                                            false,
+                                        );
+                                        ui.ctx().request_repaint();
+                                    } else if resp.clicked() && (ctrl || shift) {
+                                        select_click(
+                                            &mut self.conn_sel,
+                                            &mut self.conn_anchor,
+                                            &ids,
+                                            i,
+                                            ctrl,
+                                            shift,
+                                        );
+                                        ui.ctx().request_repaint();
+                                    }
                                 }
                             });
-                        });
                     });
-                // work-area toolbar — a chrome strip under the header: New "+", then the
-                // per-selection connection verbs ▶ Connect / lightning Disconnect (the same verbs
-                // and guards as the connection's settings page, scoped to the manager's selection
-                // instead of the active tab), then Delete. One uniform icon gap throughout — no
-                // group separators (the strip is small; grouping reads from the order itself).
-                // Export has no button here: it's the toolbar's Save As on the connection tab.
-                subbar(ui, "dbmgr_toolbar", crate::CHROME_GUTTER as i8, |ui| {
-                    if qbtn_sm(ui, ic::PLUS, p().text, "New connection").clicked() {
-                        add = true;
-                    }
-                    // the verbs act on the SINGLE selected connection: a non-active one → ▶ is
-                    // live (connect/switch); the active one → the lightning is live (disconnect).
-                    // Multi/none selected or a connect in flight → both dim.
-                    let sel: Option<Connection> = if self.conn_sel.len() == 1 {
-                        self.connections
-                            .iter()
-                            .find(|c| c.id == self.conn_sel[0])
-                            .cloned()
-                    } else {
-                        None
-                    };
-                    let connecting = self.connect_rx.is_some();
-                    if let Some(c) = &sel {
-                        let is_active = self.connected && self.active_conn_id == Some(c.id);
-                        if connecting {
-                            qbtn_off_sm(ui, ic::PLAY, "Connect (already connecting)");
-                        } else if is_active {
-                            qbtn_off_sm(
-                                ui,
-                                ic::PLAY,
-                                "Connect (this connection is already active)",
-                            );
-                        } else if qbtn_sm(ui, ic::PLAY, p().ok, "Connect").clicked() {
-                            sel_connect = Some(c.clone());
-                        }
-                        if is_active {
-                            if qbtn_sm(ui, ic::STOP, p().danger, "Disconnect").clicked() {
-                                sel_disconnect = true;
-                            }
-                        } else {
-                            qbtn_off_sm(ui, ic::STOP, "Disconnect (this connection is not active)");
-                        }
-                    } else {
-                        qbtn_off_sm(ui, ic::PLAY, "Connect (select one connection)");
-                        qbtn_off_sm(ui, ic::STOP, "Disconnect (select one connection)");
-                    }
-                    // Delete — never the connection that is LIVE right now: its session, the
-                    // metadata actors and the status-bar identity chip (a link to its settings
-                    // page) all point at it, so deleting it under a live session orphans the
-                    // connection. Disconnect first, then delete.
-                    let sel_has_active = self.connected
-                        && self
-                            .active_conn_id
-                            .is_some_and(|id| self.conn_sel.contains(&id));
-                    if self.conn_sel.is_empty() {
-                        qbtn_off_sm(ui, ic::DELETE, "Delete (select a connection)");
-                    } else if sel_has_active {
-                        qbtn_off_sm(
-                            ui,
-                            ic::DELETE,
-                            "Delete (disconnect the active connection first)",
-                        );
-                    } else if qbtn_sm(ui, ic::DELETE, p().text, "Delete selected").clicked() {
-                        do_delete = true;
-                    }
                 });
-                // list in a white island — only a left beige strip, so its top edge lines up
-                // with the editor sheet (both sit directly under the chrome rows)
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::new().fill(p().panel2).inner_margin(Margin {
-                        left: crate::CHROME_GUTTER as i8, // single gutter (window edge)
-                        right: crate::CHROME_GUTTER as i8,
-                        top: crate::CHROME_GUTTER as i8, // 4px between the sub-toolbar and the data island
-                        bottom: 0,
-                    }))
-                    .show(ui, |ui| {
-                        let ids: Vec<u64> = self.connections.iter().map(|c| c.id).collect();
-                        let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
-                        // white work-area island (connection list), vertically scrollable
-                        crate::widgets::island_panel(ui, p().ivory, |ui| {
-                            ui.set_min_size(ui.available_size());
-                            // rows fill to the very frame (no 1px inset gap) — the border is redrawn
-                            // ON TOP after the list, so edge-row fills never leave a corner gap
-                            let clip = ui.max_rect();
-                            ui.set_clip_rect(clip);
-                            // Floating overlay bar (see the Metadata Manager): reserves no width, so
-                            // rows fill edge-to-edge and a bar toggling never reflows them.
-                            crate::widgets::style_scrollbar_overlay(ui);
-                            egui::ScrollArea::vertical()
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.spacing_mut().item_spacing.y = 0.0; // tight rows — no gap between connections
-                                                                           // (id, name, dirty): a connection whose open settings tab
-                                                                           // carries unsaved edits reads "name *" — the tab-title
-                                                                           // convention, mirrored in the list
-                                    let conns: Vec<(u64, String, bool)> = self
-                                        .connections
-                                        .iter()
-                                        .map(|c| {
-                                            let dirty = self.tabs.iter().any(|t| {
-                                                t.conn_dirty
-                                                    && t.conn().is_some_and(|x| x.id == c.id)
-                                            });
-                                            (c.id, c.name.clone(), dirty)
-                                        })
-                                        .collect();
-                                    if conns.is_empty() {
-                                        ui.add_space(crate::SPACE_2);
-                                        empty_hint(ui, "No connections.\nClick + to add.");
-                                    }
-                                    for (i, (cid, n, dirty)) in conns.iter().enumerate() {
-                                        let selected = self.conn_sel.contains(cid);
-                                        let label = if n.is_empty() {
-                                            "(unnamed)".to_owned()
-                                        } else if *dirty {
-                                            format!("{} *", n)
-                                        } else {
-                                            n.clone()
-                                        };
-                                        // shared manager row (icon + name); selected → tint. The
-                                        // live/active connection (its session is up) reads green — glyph + name.
-                                        let fg = if self.connected
-                                            && self.active_conn_id == Some(*cid)
-                                        {
-                                            Some(p().ok)
-                                        } else {
-                                            None
-                                        };
-                                        let resp = manager_row_fg(
-                                            ui,
-                                            0.0,
-                                            ic::CONNECT,
-                                            label.as_str(),
-                                            selected,
-                                            fg,
-                                        );
-                                        // Double-click opens the settings tab. A plain click selects on
-                                        // PRESS (so the previous row's accent drops instantly, not after
-                                        // the whole button-hold); Ctrl/Shift multi-select on release.
-                                        // Renaming happens on the settings tab (Save), not in the list.
-                                        if resp.double_clicked() {
-                                            open_cid = Some(*cid);
-                                        } else if resp.is_pointer_button_down_on()
-                                            && !ctrl
-                                            && !shift
-                                        {
-                                            select_click(
-                                                &mut self.conn_sel,
-                                                &mut self.conn_anchor,
-                                                &ids,
-                                                i,
-                                                false,
-                                                false,
-                                            );
-                                            ui.ctx().request_repaint();
-                                        } else if resp.clicked() && (ctrl || shift) {
-                                            select_click(
-                                                &mut self.conn_sel,
-                                                &mut self.conn_anchor,
-                                                &ids,
-                                                i,
-                                                ctrl,
-                                                shift,
-                                            );
-                                            ui.ctx().request_repaint();
-                                        }
-                                    }
-                                });
-                        });
-                    });
-            });
-        ui.set_style(saved_style);
-        if close_panel {
+        });
+        if closed {
             self.left_panel = None;
         }
         if do_delete && !self.conn_sel.is_empty() {
@@ -766,17 +733,15 @@ impl JustQueryApp {
 
     /// Open (or focus) an editor tab that edits the given connection.
     pub(crate) fn open_conn_tab(&mut self, conn: Connection) {
-        if conn.id != 0
-            && let Some(i) = self
-                .tabs
-                .iter()
-                .position(|t| t.conn().is_some_and(|c| c.id == conn.id))
+        if let Some(i) = self
+            .tabs
+            .iter()
+            .position(|t| t.conn().is_some_and(|c| c.id == conn.id))
         {
             self.active_tab = i;
             self.focus_editor = true;
             return;
         }
-        let is_new = conn.id == 0;
         let title = if conn.name.is_empty() {
             "New connection".to_owned()
         } else {
@@ -786,79 +751,88 @@ impl JustQueryApp {
         self.next_tab_id += 1;
         let mut tab = Tab::new(id, title);
         tab.kind = TabKind::Connection(conn);
-        tab.conn_dirty = is_new; // a brand-new connection is unsaved
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
         self.focus_editor = true;
     }
 
-    /// Save the active connection tab: validate (name + host/port/database), commit, persist to
-    /// disk. Names may duplicate — the connection's identity is its `id`, not its name.
+    /// Save the active connection tab: validate, write the store with the form folded in, and
+    /// only then adopt it in memory — a failed write leaves memory and disk agreeing, and the
+    /// tab's `*` stays lit because its form still differs from the saved list. Names may
+    /// duplicate — the connection's identity is its `id`, not its name.
     pub(crate) fn save_conn_tab(&mut self) {
-        let idx = self.active_tab;
-        let Some(conn) = self.tabs.get(idx).and_then(|t| t.conn().cloned()) else {
-            return;
-        };
-        if let Some(err) = conn_save_error(&conn) {
+        if let Some(err) = self.cur().and_then(|t| t.conn()).and_then(conn_save_error) {
             self.error_modal = Some(err);
             return;
         }
-        self.commit_conn_tab();
-        if !self.persist_connections() {
-            self.mark_active_conn_dirty(); // not on disk yet — keep the unsaved marker
-        }
-    }
-
-    /// Write the saved-connections store; a failure surfaces in the error modal. Returns whether
-    /// the store is on disk.
-    pub(crate) fn persist_connections(&mut self) -> bool {
-        match save(&self.connections) {
-            Ok(()) => true,
-            Err(e) => {
-                self.error_modal = Some(e);
-                false
-            }
-        }
-    }
-
-    /// Re-flag the active connection tab as unsaved (its commit didn't reach the disk).
-    fn mark_active_conn_dirty(&mut self) {
-        if let Some(t) = self.cur_mut() {
-            t.conn_dirty = true;
-        }
-    }
-
-    /// In-memory part of saving a connection tab (no disk) — assign an id for a new connection,
-    /// update the saved list, retitle the tab and clear its dirty flag.
-    pub(crate) fn commit_conn_tab(&mut self) {
-        let idx = self.active_tab;
-        let Some(mut conn) = self.tabs.get(idx).and_then(|t| t.conn().cloned()) else {
+        let Some((list, conn)) = self.list_with_active_form() else {
             return;
         };
-        if let Some(existing) = self
-            .connections
-            .iter_mut()
-            .find(|c| c.id != 0 && c.id == conn.id)
-        {
+        if let Err(e) = save(&list) {
+            self.error_modal = Some(e);
+            return;
+        }
+        self.connections = list;
+        self.adopt_conn_tab(conn);
+    }
+
+    /// Write the saved-connections store; a failure surfaces in the error modal.
+    pub(crate) fn persist_connections(&mut self) {
+        if let Err(e) = save(&self.connections) {
+            self.error_modal = Some(e);
+        }
+    }
+
+    /// True when `t` is a connection tab whose form differs from the saved list (or is not in
+    /// it yet): the `*` marker, the lit Save, the close-confirm. Derived, not stored — an edit
+    /// typed and reverted by hand, or undone back to the saved state, reads clean by itself.
+    pub(crate) fn conn_unsaved(&self, t: &Tab) -> bool {
+        t.conn().is_some_and(|c| {
+            self.connections
+                .iter()
+                .find(|s| s.id == c.id)
+                .is_none_or(|s| conn_forms_differ(c, s))
+        })
+    }
+
+    /// The saved list with the active tab's form folded in — an existing connection replaced
+    /// in place, a new one (id 0) stamped with its id + creation time and appended — and the
+    /// form as the tab will adopt it. `None` off a connection tab.
+    fn list_with_active_form(&self) -> Option<(Vec<Connection>, Connection)> {
+        let mut conn = self.cur().and_then(|t| t.conn().cloned())?;
+        let mut list = self.connections.clone();
+        if let Some(existing) = list.iter_mut().find(|c| c.id != 0 && c.id == conn.id) {
             *existing = conn.clone();
         } else {
-            // id + creation stamp: sorts after existing connections (and persists)
-            let (id, created) = next_conn_stamp(&self.connections);
+            let (id, created) = next_conn_stamp(&list);
             conn.id = id;
             if conn.created == 0 {
                 conn.created = created;
             }
-            self.connections.push(conn.clone());
+            list.push(conn.clone());
         }
+        Some((list, conn))
+    }
+
+    /// Put the saved form (with its stamped id) back on the active tab and retitle it.
+    fn adopt_conn_tab(&mut self, conn: Connection) {
         let title = if conn.name.is_empty() {
             "Connection".to_owned()
         } else {
             conn.name.clone()
         };
-        if let Some(t) = self.tabs.get_mut(idx) {
+        if let Some(t) = self.cur_mut() {
             t.kind = TabKind::Connection(conn);
             t.title = title;
-            t.conn_dirty = false;
+        }
+    }
+
+    /// The in-memory half of a Save (no disk): the list takes the form, the tab is retitled.
+    #[cfg(test)]
+    pub(crate) fn commit_conn_tab(&mut self) {
+        if let Some((list, conn)) = self.list_with_active_form() {
+            self.connections = list;
+            self.adopt_conn_tab(conn);
         }
     }
 
@@ -876,38 +850,17 @@ impl JustQueryApp {
         self.test_result = None;
         std::thread::spawn(move || {
             let res = match parse_port(&c.port) {
-                Ok(p) => try_connect(&c.host, p, &c.db, &c.user, &c.password),
+                Ok(p) => try_connect(c.host.trim(), p, c.db.trim(), c.user.trim(), &c.password),
                 Err(e) => Err(e),
             };
             let _ = tx.send(res);
         });
     }
 
-    /// Export the active connection tab to a chosen `.conn` file (the Save As verb on a
-    /// connection tab) — the `.conn` hand-around format (the store itself is
-    /// `connections.json` now), minus the password: exports carry no credentials, so the file
-    /// is safe to hand around.
-    pub(crate) fn export_active_conn(&mut self) {
-        let Some(mut c) = self.cur().and_then(|t| t.conn().cloned()) else {
-            return;
-        };
-        // the password never leaves the machine: an export carries every setting EXCEPT it (the
-        // DPAPI ciphertext is machine-bound, but a copy would still import on THIS machine)
-        c.password = String::new();
-        let suggested = format!("{}.conn", safe_name(&c.name));
-        let Some(dest) = crate::dialog::save_file(Some(&suggested)) else {
-            return;
-        };
-        if let Err(e) = std::fs::write(&dest, conn_to_text(&c)) {
-            self.error_modal = Some(format!("Export failed: {e}"));
-        }
-    }
-
     /// Delete a connection: drop it from the list, persist the store, and close any open
     /// settings tab.
     pub(crate) fn delete_connection(&mut self, id: u64) {
         self.connections.retain(|c| c.id != id);
-        self.persist_connections(); // rewrites the store without the deleted entry
         let idxs: Vec<usize> = self
             .tabs
             .iter()
@@ -1097,16 +1050,16 @@ impl JustQueryApp {
             self.busy_prompt = None;
         } else if kill {
             self.busy_prompt = None;
-            // abandon every tab's running query / parked stream and drop the session connections
-            self.reset_all_sessions();
             match action {
+                // the connect kills the running work itself — but only once it SUCCEEDED
+                // (`finish_main_connect`); a failed attempt leaves every tab exactly as it was
                 PendingConn::Connect => {
                     // the page's connection, staged when the prompt went up
                     if let Some(c) = self.pending_connect.take() {
                         self.start_main_connect(&c);
                     }
                 }
-                PendingConn::Disconnect => self.disconnect_now(),
+                PendingConn::Disconnect => self.disconnect_now(), // resets every session itself
             }
         }
     }
@@ -1135,7 +1088,6 @@ impl JustQueryApp {
         let idx = self.active_tab.min(self.tabs.len().saturating_sub(1));
         // Actions (Save · Test connection) live on the main toolbar now — the page carries no
         // buttons of its own (a Page only ever holds clickable content, never widget buttons).
-        let mut changed = false;
         // the form field holding focus this frame (its ordinal) — reported by the rows below,
         // consumed by the tab-level undo's session bookkeeping after the panel
         let mut focused_field: Option<usize> = None;
@@ -1253,9 +1205,6 @@ impl JustQueryApp {
                                                         ),
                                                         te,
                                                     );
-                                                    if r.changed() {
-                                                        changed = true;
-                                                    }
                                                     if r.has_focus() {
                                                         focused_field = Some(field_i);
                                                     }
@@ -1349,9 +1298,6 @@ impl JustQueryApp {
                                 }
                             });
                     });
-                if changed && let Some(t) = self.tabs.get_mut(idx) {
-                    t.conn_dirty = true;
-                }
                 // tab-level undo bookkeeping: close/open the field edit session around what
                 // the form just rendered (the panel above only reported `focused_field`)
                 if let Some(t) = self.tabs.get_mut(idx)

@@ -135,7 +135,6 @@ pub(crate) struct ResultSet {
     pub rows: Vec<Row>,      // every row fetched SO FAR (a lazy grid grows this on demand)
     // ---- lazy fetch (a statement streamed on demand via COPY TO STDOUT) ----
     pub lazy: bool, // this grid is a live lazy stream (fetch buttons apply) vs a fully-buffered grid
-    pub more: bool, // more rows remain on the server (the stream isn't exhausted) — buttons armed
     pub fetching: bool, // a fetch command is in flight (buttons disabled until it settles)
     pub stale: bool, // this result advertises more server-side rows but has NO live stream to fetch
     // them — a live stream lost before EOF (idle timeout / a Refresh or new run reclaiming the
@@ -158,7 +157,6 @@ pub(crate) struct ResultSet {
     // ---- client-side sort (over the rows fetched so far) ----
     pub sort: Vec<(usize, bool)>, // active sort keys (data column index, descending); order = priority
     pub view: Vec<usize>,         // visible row → index into `rows`; empty = identity (unsorted)
-    pub view_dirty: bool,         // `view` needs rebuilding (the sort changed)
     // ---- status model (result-tab glyph / count / timer) ----
     pub is_status: bool, // a synthetic command/error status grid (not real data → counts as "0 rows")
     pub load_elapsed: Option<std::time::Duration>, // CUMULATIVE wall time (run start → this result's first page)
@@ -170,7 +168,8 @@ pub(crate) fn grid_widths(columns: &[String], rows: &[Row]) -> Vec<f32> {
     let mut widths: Vec<f32> = columns.iter().map(|c| c.chars().count() as f32).collect();
     for row in rows.iter().take(200) {
         for (i, w) in widths.iter_mut().enumerate() {
-            let n = row.cell(i).map_or(1, |v| v.chars().count());
+            // the width clamps at ~52 chars, so a huge value needs no full decode
+            let n = row.cell(i).map_or(1, |v| v.chars().take(60).count());
             *w = w.max(n as f32);
         }
     }
@@ -193,7 +192,6 @@ impl ResultSet {
             },
             rows,
             lazy: false,
-            more: false,
             fetching: false,
             stale: false,
             sql: String::new(),
@@ -206,7 +204,6 @@ impl ResultSet {
             fetch_started: None,
             sort: Vec::new(),
             view: Vec::new(),
-            view_dirty: false,
             is_status: false,
             load_elapsed: None,
             fetch_elapsed: std::time::Duration::ZERO,
@@ -232,13 +229,10 @@ impl ResultSet {
     /// Message; the row links back to `line` (1-based; 0 = unknown). Tab label = `label`.
     pub(crate) fn status(ok: bool, label: &str, line: usize, text: &str) -> Self {
         let cols = vec!["Status".to_owned(), "Line".to_owned(), "Message".to_owned()];
-        let ln = if line > 0 {
-            line.to_string()
-        } else {
-            NULL_DISPLAY.to_owned()
-        };
+        let ln = (line > 0).then(|| line.to_string());
         let st = if ok { "OK" } else { "Error" };
-        let mut rs = Self::new(cols, vec![Row::from_texts([st, ln.as_str(), text])]);
+        let row = Row::from_cells([Some(st), ln.as_deref(), Some(text)]); // no line → a real NULL
+        let mut rs = Self::new(cols, vec![row]);
         rs.err = !ok;
         rs.is_status = true; // synthetic status grid → its tab reads "0 rows", not the synthetic row count
         rs.goto_line = (line > 0).then_some(line);
@@ -269,16 +263,15 @@ impl ResultSet {
             self.sort.clear();
             self.sort.push((col, false));
         }
-        self.view_dirty = true;
+        self.rebuild_view();
     }
 
     /// Rebuild the display permutation from the active sort keys (stable; NULLs last on
     /// ascending). Each key column is classified ONCE — integers if every non-NULL cell parses as
     /// one, else floats, else text — and its numbers are parsed once up front, so the comparator
     /// is a cheap total order (a per-pair numeric-or-text guess is not transitive: "10" < "1a" <
-    /// "9" < "10", which `sort_by` may panic on). Empty `sort` → identity. Clears the dirty flag.
+    /// "9" < "10", which `sort_by` may panic on). Empty `sort` → identity.
     pub(crate) fn rebuild_view(&mut self) {
-        self.view_dirty = false;
         if self.sort.is_empty() {
             self.view.clear();
             return;
@@ -404,9 +397,9 @@ pub(crate) fn disarm_lazy_grids(panel: &mut [ResultTab]) {
         if let ResultTab::Data(rs) = sheet {
             if rs.lazy {
                 rs.stale = true;
+                rs.truncated = true; // partial — the tab's `…` goes with the live buttons
             }
             rs.lazy = false;
-            rs.more = false;
             rs.fetching = false;
         }
     }

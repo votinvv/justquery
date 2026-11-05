@@ -180,8 +180,105 @@ pub fn hbar(
     );
 }
 
+// ---- mouse-wheel notches: deterministic, N rows per click, no smoothing ------------------------
+//
+// egui turns one wheel click into 40 points and (for a mouse, not a trackpad) spreads them over
+// the next frames with an exponential ease — hard-coded, not configurable. Read through
+// `smooth_scroll_delta` every click is a small animation that lands on a fractional row: it reads
+// as lag. So the editor and the grid take the clicks RAW: `intercept_notches` (raw_input_hook)
+// removes whole-notch wheel events from egui's input when the pointer is over a registered owner
+// and keeps the notch count for the frame; the owner then scrolls exactly `wheel_lines` rows per
+// notch, at once. Trackpad deltas (fractional, plus kinetic.rs's momentum) and every other scroll
+// area in the app keep egui's path.
+
+/// Id of the per-frame owner list (rects + layers registered during the frame, read by the hook).
+fn owners_id() -> egui::Id {
+    egui::Id::unique("wheel_notch_owners")
+}
+/// Id of this frame's intercepted notches (rows to scroll, both axes — already × `wheel_lines`).
+fn notches_id() -> egui::Id {
+    egui::Id::unique("wheel_notches")
+}
+
+/// Register `rect` (on the calling ui's layer) as a notch owner for the NEXT frame's intercept.
+/// Call every frame from the editor / grid body.
+pub fn claim_notches(ui: &egui::Ui, rect: Rect) {
+    let layer = ui.layer_id();
+    ui.ctx().data_mut(|d| {
+        d.get_temp_mut_or_default::<Vec<(egui::LayerId, Rect)>>(owners_id())
+            .push((layer, rect));
+    });
+}
+
+/// Rows to scroll this frame from intercepted wheel notches, if the pointer is over `rect`
+/// (x = horizontal "rows", from shift+wheel or a tilt wheel). Multiply by the owner's row height.
+pub fn notches(ui: &egui::Ui, rect: Rect) -> Vec2 {
+    if !ui.rect_contains_pointer(rect) {
+        return Vec2::ZERO;
+    }
+    ui.ctx()
+        .data(|d| d.get_temp::<Vec2>(notches_id()))
+        .unwrap_or(Vec2::ZERO)
+}
+
+/// Take whole-notch mouse-wheel events away from egui when the pointer is over a notch owner
+/// (its rect on the top layer at that spot — a popup or modal over it keeps the wheel), and
+/// publish the rows they scroll (`wheel_lines` per notch) for [`notches`]. Runs from
+/// `raw_input_hook`, AFTER the kinetic filter (which already cancels momentum on a notch).
+/// `pointer` is the last known pointer position (events in this batch may move it).
+pub fn intercept_notches(
+    ctx: &egui::Context,
+    raw_input: &mut egui::RawInput,
+    pointer: Option<egui::Pos2>,
+    wheel_lines: f32,
+) {
+    let owners: Vec<(egui::LayerId, Rect)> = ctx
+        .data_mut(|d| d.remove_temp(owners_id()))
+        .unwrap_or_default();
+    let mut pos = pointer;
+    let mut rows = Vec2::ZERO;
+    raw_input.events.retain(|ev| match ev {
+        egui::Event::PointerMoved(p) => {
+            pos = Some(*p);
+            true
+        }
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta,
+            modifiers,
+            ..
+        } if !(modifiers.command || modifiers.ctrl) => {
+            // a trackpad (and kinetic.rs's momentum) reports fractional lines — not a notch
+            let frac = |v: f32| (v - v.round()).abs() > 0.01;
+            if frac(delta.x) || frac(delta.y) {
+                return true;
+            }
+            let over = pos.is_some_and(|p| {
+                let top = ctx.layer_id_at(p);
+                owners
+                    .iter()
+                    .any(|(layer, r)| r.contains(p) && top.is_none_or(|t| t == *layer))
+            });
+            if !over {
+                return true;
+            }
+            // shift+wheel → horizontal (unless the mouse already tilted)
+            let d = if modifiers.shift && delta.x == 0.0 {
+                Vec2::new(delta.y, 0.0)
+            } else {
+                *delta
+            };
+            rows += d * wheel_lines;
+            false
+        }
+        _ => true,
+    });
+    ctx.data_mut(|d| d.insert_temp(notches_id(), rows));
+}
+
 /// Wheel/touchpad scroll delta for this frame, if the pointer is over `rect`
-/// (kinetic.rs injects the same wheel events — works transparently).
+/// (kinetic.rs injects the same wheel events — works transparently). Mouse notches over a
+/// registered owner are NOT in here (see [`intercept_notches`]) — add [`notches`] × row height.
 pub fn wheel_delta(ui: &egui::Ui, rect: Rect) -> Vec2 {
     if !ui.rect_contains_pointer(rect) {
         return Vec2::ZERO;
@@ -215,15 +312,21 @@ impl Fade {
         const HOLD: f64 = 0.9; // fully visible this long after the last activity
         const FADE: f32 = 0.22; // then ease over this
         const OPACITY: f32 = 0.65; // semi-transparent, so the content shows through
-        let now = ui.input(|i| i.time);
-        let moved = ui.rect_contains_pointer(area)
-            && ui.input(|i| i.pointer.delta() != Vec2::ZERO || i.pointer.any_down());
+                                   // one input read per call (it runs every frame for every grid / editor / list)
+        let (now, dt, pointer_active) = ui.input(|i| {
+            (
+                i.time,
+                i.stable_dt,
+                i.pointer.delta() != Vec2::ZERO || i.pointer.any_down(),
+            )
+        });
+        let moved = pointer_active && ui.rect_contains_pointer(area);
         if scrolled || moved {
             self.last_active = now;
         }
         let idle = now - self.last_active;
         let target = if idle < HOLD { 1.0 } else { 0.0 };
-        let step = ui.input(|i| i.stable_dt).min(0.1) / FADE; // clamp dt so the first frame after an idle can't jump
+        let step = dt.min(0.1) / FADE; // clamp dt so the first frame after an idle can't jump
         self.vis = if self.vis < target {
             (self.vis + step).min(target)
         } else {
@@ -237,5 +340,71 @@ impl Fade {
                 .request_repaint_after(std::time::Duration::from_secs_f64(HOLD - idle));
         }
         self.vis * OPACITY
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One headless frame: no renderer applies the font atlas, so its delta is dropped on purpose.
+    fn frame(ctx: &egui::Context, raw: egui::RawInput, f: impl FnMut(&mut egui::Ui)) {
+        let mut out = ctx.run_ui(raw, f);
+        out.textures_delta.clear();
+    }
+
+    fn wheel(delta: Vec2, source: egui::MouseWheelSource) -> egui::Event {
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta,
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source,
+        }
+    }
+
+    #[test]
+    fn mouse_notches_over_an_owner_leave_egui_and_become_rows() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(200.0, 100.0));
+        // frame 1: an owner registers its rect for the next frame's intercept
+        frame(&ctx, egui::RawInput::default(), |ui| {
+            claim_notches(ui, rect)
+        });
+        let mut raw = egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(egui::pos2(10.0, 10.0)),
+                wheel(Vec2::new(0.0, -1.0), egui::MouseWheelSource::Wheel), // one notch down
+                wheel(Vec2::new(0.0, -0.37), egui::MouseWheelSource::Trackpad), // a finger: not a notch
+            ],
+            ..Default::default()
+        };
+        intercept_notches(&ctx, &mut raw, None, 3.0);
+        assert_eq!(
+            raw.events.len(),
+            2,
+            "the notch is taken, the fractional delta stays"
+        );
+        let mut rows = Vec2::ZERO;
+        frame(&ctx, raw, |ui| {
+            claim_notches(ui, rect);
+            rows = notches(ui, rect);
+        });
+        assert_eq!(rows, Vec2::new(0.0, -3.0), "one notch = wheel_lines rows");
+    }
+
+    #[test]
+    fn notches_off_an_owner_stay_with_egui() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(50.0, 50.0));
+        frame(&ctx, egui::RawInput::default(), |ui| {
+            claim_notches(ui, rect)
+        });
+        let mut raw = egui::RawInput {
+            events: vec![wheel(Vec2::new(0.0, 1.0), egui::MouseWheelSource::Wheel)],
+            ..Default::default()
+        };
+        intercept_notches(&ctx, &mut raw, Some(egui::pos2(300.0, 300.0)), 3.0);
+        assert_eq!(raw.events.len(), 1, "off the owner the wheel is egui's");
     }
 }

@@ -60,7 +60,9 @@ blank gaps between them come out equal. UI text uses the native **Segoe UI** for
 editor is **JetBrains Mono**, with SQL **keywords in bold** and everything else regular weight. The
 UI is **English-only**. All colours live in one
 [`Palette`](src/theme.rs); JustQuery ships **Light** and **Dark** palettes, switchable at runtime with
-**Ctrl+Shift+D** and remembered across launches (`%APPDATA%\JustQuery\settings.json`).
+**Ctrl+Shift+D** or from the **Settings Manager** (the toolbar's gear: preference sections open as
+tabs, Save applies at once) and remembered across launches (`%APPDATA%\JustQuery\settings.json`,
+one JSON object per section).
 
 ## Features in the shell
 
@@ -97,11 +99,13 @@ UI is **English-only**. All colours live in one
 - Unicode-aware word navigation in the editor (Ctrl+←/→ and Ctrl+Shift+←/→ work on Cyrillic etc.,
   not just ASCII — the editor implements its own Unicode-aware word boundaries, see `doc/mod.rs`);
   the same boundaries drive **word deletion** — Ctrl+Backspace (word before) and Ctrl+Delete (after).
-- **One static toolbar** in the caption row (there are no text menus): file actions, the two dock
-  toggles and the per-tab verbs — **Execute** (F8), **Execute in separate sessions** (Ctrl+F8),
+- **One static toolbar** in the caption row (there are no text menus): file actions, the three dock
+  toggles (Connection, Metadata and Settings Managers) and the per-tab verbs — **Execute** (F8) with a
+  split-arrow **run menu** listing both run actions with a one-line description each (**Execute in
+  separate sessions** = Ctrl+F8),
   **Stop** (F7), Refact (F9, reserved) and **Inspect** (F10 — Test connection on a connection page).
   Every icon keeps its slot on every tab; only whether it is live or dimmed changes. Undo / Redo
-  (Ctrl+Z, Ctrl+Shift+Z / Ctrl+Y) act on the active tab. About and Scan open as singleton tabs.
+  (Ctrl+Z, Ctrl+Shift+Z / Ctrl+Y) act on the active tab. About, Scan and the settings sections open as singleton tabs.
   Modals are reserved for connecting and for action confirmations.
 - A **Connection Manager** side panel (resizable, vertically scrolled): single click selects a
   connection (Ctrl/Shift for multi-select; selection commits on press so the accent moves instantly),

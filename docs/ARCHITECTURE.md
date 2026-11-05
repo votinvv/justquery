@@ -37,7 +37,11 @@ Frame and screen:
 
 | Module | Responsibility |
 |--------|-----------------|
-| `main.rs` | The `JustQueryApp` state, screen-level layout, the `update` loop, the toolbar, dispatch by tab kind |
+| `main.rs` | The `JustQueryApp` and `Tab` state, startup, the `update` loop and frame guard, shortcuts, tab operations, the editor host, modals, dispatch by tab kind |
+| `run.rs` | The query run model, UI side: launching / queuing a run, the worker message loop (`poll_exec`), fetch verbs, the idle timeout, Stop and its escalation, the per-tab run status |
+| `toolbar.rs` | The main icon toolbar: file actions, the three manager toggles, the per-tab verb group (Execute + run menu, Stop, Refact, Inspect) |
+| `result_panel.rs` | The bottom result panel: sheet strip, fetch toolbar, grid / probe body, cell and row selection |
+| `chrome.rs` | The editor tab bar, the status bar and its chips, the dock / island margins |
 | `titlebar.rs` | The caption bar: logo, the icon toolbar (pulled up when the text menus went away), the centered active tab's title, window buttons — one chrome row |
 | `winchrome.rs` | Custom window chrome: drag-to-move, border, resize grips, caption buttons (OS decorations are disabled) |
 | `startup.rs` | Launching the window with no visible "unfold" (hidden window + warm-up), OS corner rounding (DWM), the themed bitmap I-beam cursor (egui `set_cursor_image`) |
@@ -47,7 +51,7 @@ Frame and screen:
 | `icons.rs` | The icon glyph set (Ionicons → `assets/justquery-icons.ttf`, fixed codepoints U+E900..) |
 | `dialog.rs` | Win32 FFI: system Open/Save dialogs (owned by the app window), the startup-failure message box, local time |
 | `kinetic.rs` | Kinetic (momentum) trackpad scrolling |
-| `vscroll.rs` | Custom f64 disappearing-overlay scrollbars for virtual scrolling (grid + editor), with the per-tab `Fade` state |
+| `vscroll.rs` | Custom f64 disappearing-overlay scrollbars for virtual scrolling (grid + editor), with the per-tab `Fade` state; mouse-wheel notch interception (whole rows per click, no egui smoothing) |
 
 Document and editor:
 
@@ -92,6 +96,8 @@ Metadata:
 | `meta_collector.rs` | The background SCANER thread: incremental fingerprint-diff into `SharedStore` |
 | `meta_details.rs` | On-demand fetch of an object's columns (its own connection) |
 | `meta_manager_modal.rs` | The Scan tab (collector settings + log); the status-bar `scan` chip's colour helper |
+| `settings.rs` | App preferences (`settings.json`): the sectioned model, load / legacy migration / save |
+| `settings_ui.rs` | The Settings Manager (dock) and the settings section tabs (draft, `*`, Save = apply) |
 | `about.rs` | The About tab (app identity, version, the releases link) + the status-bar version chip (there is no in-app update check) |
 
 Other: `tests.rs` — regression tests (logic + headless render); `build.rs` — embedding the
@@ -288,10 +294,19 @@ keep their own subbars (New / Import / Delete, …).
   its unsaved `*`). The password is encrypted with **DPAPI** (`crypt.rs`, crypt32 FFI); an entry
   whose password DPAPI can't encrypt fails the save instead of being persisted blank. A legacy
   per-file store (`connections\*.conn`) is migrated on first load and removed only after the new
-  store is on disk. App preferences are `settings.json` (serde, unknown keys ignored).
+  store is on disk. App preferences are `settings.json` (`settings.rs`: one object per section — `appearance` /
+  `editor` / `results`; serde, unknown keys ignored; a pre-sections flat `theme` key migrates on load).
+  The **Settings Manager** (`settings_ui.rs`, the toolbar's gear) lists the sections in the left dock;
+  each opens as a singleton tab editing a DRAFT (`Tab.settings_draft`; `*` = the draft's section differs
+  from the live values, so a hand-reverted edit reads as saved), and Save (Ctrl+S / toolbar) writes the
+  file and applies the section at once — the values are read live from `App::settings`, the theme is
+  pushed into egui by the frame loop (`sync_theme`).
 - **Live connection.** Connect is **Execute (▶ / F8) on a connection's settings page**, using the
   form's current values (unsaved edits included); it opens the connection in the background behind
-  a blocking "Connecting…" overlay. Everything the attempt targets — connection id, resolved
+  a blocking "Connecting…" overlay — for at most `CONNECT_DEADLINE` (20 s): only the TCP step has a
+  timeout of its own, so a server that accepted the socket but never completes the handshake or
+  the probe is reported as timed out and the app unblocks (the thread finishes on its own later).
+  Everything the attempt targets — connection id, resolved
   credentials, metadata settings, the identity label — is **staged** (`pending_*`) and applied only
   on success (`finish_main_connect`), which is also when the previous session state (tab sessions,
   metadata actors) is torn down. A failed or cancelled attempt (`fail_main_connect`) drops the
@@ -405,12 +420,27 @@ keep their own subbars (New / Import / Delete, …).
   cancel and KEEP READING until the stream ends — **57014 proves the cancel was consumed by this
   very stream** (clean); a **natural EOF** means the signal may still be in flight → a **1 s grace**
   before the connection is reused, so it dies on the idle backend; any other read error → the
-  session is dead (`Handled::Fatal` → the client is dropped, the tab's next run reconnects). A LOST
-  cancel just means the drain transfers the tail — slower, still correct. Close points: a **new run /
-  Refresh on the editor tab** (ANY of its result sheets — the tab has one session connection), the
-  **editor tab closing**, the **results panel ×**, the 5-minute **idle timeout** (silent), and
-  **disconnect**; `close_lazy_stream` also trips the lightning flag first, so an in-flight fetch
-  pauses promptly instead of finishing a 100 MB pull before the worker sees `Close`.
+  session is dead (`Handled::Fatal` → the client is dropped, the tab's next run reconnects). The
+  drain is **bounded** (`DRAIN_MAX_MS`, 3 s): once the drain unblocks the backend the cancel lands
+  within milliseconds, so a drain still running after that means the cancel was LOST (a pooler, a
+  dropped packet) or the backend can't be interrupted — and the tail may be billions of rows. The
+  worker then gives the session up (`EarlyEnd::GaveUp` → `Fatal`): it **terminates its own backend**
+  (`Kill::terminate` — `pg_terminate_backend` from a short-lived helper session) and drops the client;
+  the tab's next run reconnects. Terminating is the only way to end a parked stream without
+  reading it: the sync client's drop closes gracefully, which first lets the connection deliver
+  every in-flight response — the whole COPY tail (measured: a dropped client kept a 1 GB stream's
+  backend busy for the full transfer). Close points for `Close`: a
+  **new run / Refresh on the editor tab** (ANY of its result sheets — the tab has one session
+  connection), the **results panel ×** and the **idle timeout** (silent; `settings.results.stream_idle_secs`)
+  — for SESSION-mode streams, whose session stays in use. A **multisession** stream's session is
+  disposable, and so is the tab's on **tab close** and **disconnect**: those send `FetchCmd::Abandon`
+  instead — the worker terminates its backend and drops the client at once, no cancel, no drain
+  (a backend parked in `ClientWrite` ignores a cancel until its send completes). The live tests
+  `live_abandon_*` / `live_close_*` prove both verbs against a Docker Postgres and through a
+  PgBouncer in session mode (`JQ_TEST_PGB_PORT`): Abandon ends the parked backend in ~0.1–0.3 s,
+  Close keeps the session with the cancel landing in well under a second.
+  `close_lazy_stream` also trips the lightning flag first, so an in-flight fetch pauses promptly
+  instead of finishing a 100 MB pull before the worker sees the command.
   - Whenever a live stream is lost **before EOF** — the idle timeout, a Refresh / new run reclaiming
   the connection, a disconnect, or a dead worker (all funneled through `disarm_lazy_grids`), or a
   stream error at `LazyEnd` — the grid is marked `ResultSet.stale`. `stale` fetch buttons stay **live
@@ -439,10 +469,11 @@ keep their own subbars (New / Import / Delete, …).
   never sticks up under the last row); with exactly a viewport-full of rows the strip adds a small
   BAR-high scroll range that frees the bottom row from under the bar.
 - **Run actions (`RunMode`).** The main Run button (F8) **always** runs in session mode — it never
-  changes behavior. The second toolbar verb right of Execute — the green play triangle with a
-  three-bar badge (`run-multi`, U+E91F), **Ctrl+F8** — runs in separate sessions, with the same
-  launch guards (dimmed with the reason when not executable; the strip itself is static — the
-  button is drawn on every tab, dimmed off SQL). Each tab remembers the mode its current/last run
+  changes behavior. A split arrow glued to Execute (`widgets::split_arrow`) opens the **run menu**
+  (`widgets::action_menu`): the two run ACTIONS, each a label over a one-line description with its key
+  — Execute (F8) and Execute in separate sessions (the `run-multi` glyph, U+E91F, **Ctrl+F8**). A row
+  runs at once; nothing is remembered. The arrow shares Execute's launch guards (dimmed with the reason
+  when not executable; the strip itself is static — drawn on every tab, dimmed off SQL). Each tab remembers the mode its current/last run
   used (`Tab.exec_mode` — routes the deferred-vs-close decision and Refresh re-runs).
   - **Session (the main button)** — statements run in sequence on the tab's ONE session
   connection (session state persists). A SINGLE-statement run keeps the defetchable COPY stream;
@@ -573,3 +604,12 @@ single exe.
 | `memmap2` / `encoding_rs` / `memchr` | The document model: mmap, encodings, fast byte search |
 | `serde` / `serde_json` | The connection store and `settings.json` |
 | `winresource` (build) | The application icon in the exe |
+
+## 13. Background workers wake the UI
+
+The metadata collector and the details worker are handed the `egui::Context` when they are
+started (`App::egui_ctx`, captured on the first frame; `None` in tests). Every message they send
+is followed by `request_repaint()`, so the UI never polls at 10 Hz while a scan runs or a tab
+loads — it sleeps until the worker has something to show. Dropping the `CollectorHandle` also
+raises a stop flag the scan checks between schemas, so a disconnect mid-scan leaves no orphan
+scan running into a store nobody reads.

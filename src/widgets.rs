@@ -4,7 +4,7 @@
 //! [`crate::winchrome`].
 
 use crate::theme::p;
-use crate::{DIAG_BOXES, RADIUS_CONTROL, RADIUS_ISLAND};
+use crate::{RADIUS_CONTROL, RADIUS_ISLAND};
 use eframe::egui;
 use egui::{Color32, CornerRadius, Margin, Pos2, Stroke, Vec2};
 
@@ -92,24 +92,63 @@ pub fn modal_header(ui: &mut egui::Ui, title: &str) -> bool {
     closed
 }
 
+/// The left-dock scaffold shared by the three managers: the resizable `left_panel` (ONE panel
+/// id, so the dock width is shared), a header the tab bar's height with the title left and a
+/// close × right (centred in the full row so it lines up with the tab labels), then `body`
+/// (a sub-toolbar and/or the list island). Returns true when the × was clicked — the caller
+/// closes the dock. The min width fits the longest title + the ×, so a title is never clipped.
+pub fn manager_dock(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) -> bool {
+    let mut closed = false;
+    let saved_style = hush_resize_line(ui); // blank the resize line for this panel's ui
+    egui::Panel::left("left_panel")
+        .resizable(true)
+        .default_size(220.0)
+        .size_range(196.0..=460.0)
+        .show_separator_line(false)
+        .frame(
+            egui::Frame::new()
+                .fill(p().panel2)
+                .inner_margin(egui::Margin::ZERO),
+        )
+        .show(ui, |ui| {
+            ui.style_mut().visuals.override_text_color = None;
+            egui::Panel::top(egui::Id::unique(("dock_header", title)))
+                .exact_size(crate::TABBAR_H)
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(p().panel2)
+                        .inner_margin(egui::Margin {
+                            left: crate::DOCK_TITLE_INDENT as i8,
+                            right: crate::CHROME_GUTTER as i8,
+                            top: 0,
+                            bottom: 0,
+                        }),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        // same size/weight as the tab labels, so title and tabs read as one band
+                        ui.label(egui::RichText::new(title).size(13.0).color(p().text));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if close_x(ui, "Close panel") {
+                                closed = true;
+                            }
+                        });
+                    });
+                });
+            body(ui);
+        });
+    ui.set_style(saved_style);
+    closed
+}
+
 /// Empty-state hint with a real left indent (SPACE_2) instead of leading ASCII spaces, so the
 /// hint aligns with the row glyphs in the same island and stays stable under any font.
 pub fn empty_hint(ui: &mut egui::Ui, text: &str) {
-    let galley = ui.painter().layout(
-        text.to_owned(),
-        egui::FontId::proportional(crate::theme::BODY_SIZE),
-        p().text_dim,
-        f32::INFINITY,
-    );
-    let h = galley.size().y;
-    ui.allocate_ui_with_layout(
-        Vec2::new(ui.available_width(), h),
-        egui::Layout::left_to_right(egui::Align::TOP),
-        |ui| {
-            ui.add_space(crate::SPACE_2);
-            ui.label(egui::RichText::new(text).color(p().text_dim));
-        },
-    );
+    ui.horizontal_top(|ui| {
+        ui.add_space(crate::SPACE_2);
+        ui.label(egui::RichText::new(text).color(p().text_dim));
+    });
 }
 
 /// A work-area sub-toolbar strip: a chrome band (same fill as the surrounding chrome, no border
@@ -154,7 +193,7 @@ pub fn subbar(ui: &mut egui::Ui, id: &'static str, left: i8, add: impl FnOnce(&m
 
 /// Frameless icon button (size-parameterized): neutral soft box on hover, glyph keeps its colour.
 /// The single icon-button engine (size-parameterized). `enabled=false` → inert, dimmed, no
-/// hover box (except under DIAG_BOXES); the glyph takes the `disabled` colour and the `color`
+/// hover box; the glyph takes the `disabled` colour and the `color`
 /// argument is ignored. Returns a Response (the off wrappers ignore it). There used to be two
 /// nearly identical engines.
 fn qbtn_glyph(
@@ -174,10 +213,8 @@ fn qbtn_glyph(
         egui::Sense::hover()
     };
     let (rect, resp) = ui.allocate_exact_size(size, sense);
-    // hover soft box fades in/out (~0.1s) — only for the active one; disabled shows it only under DIAG_BOXES
-    let t = if crate::DIAG_BOXES {
-        1.0
-    } else if enabled {
+    // hover soft box fades in/out (~0.1s) — only for the active one
+    let t = if enabled {
         ui.ctx().animate_bool(resp.id, resp.hovered())
     } else {
         0.0
@@ -192,14 +229,35 @@ fn qbtn_glyph(
     }
     // hover is neutral: the soft box is the affordance, the glyph keeps its colour (accent is
     // reserved for committed/meaningful state, never hover — Design System §2).
-    ui.painter().text(
+    icon_centered(
+        ui.painter(),
         rect.center(),
-        egui::Align2::CENTER_CENTER,
         icon,
         egui::FontId::proportional(glyph),
         if enabled { color } else { p().disabled },
     );
     resp.on_hover_text(tip)
+}
+
+/// Paint one icon glyph with its INK centred on `center` — not its em box. Centring the galley
+/// (`Align2::CENTER_CENTER`) centres the glyph's advance width, and between the font's side
+/// bearings and the layout's pixel rounding each glyph landed somewhere else in its square cell
+/// (measured 0.5–5 px left and ~1.5 px high at 150%, glyph by glyph). `Galley::mesh_bounds` is
+/// the ink as it will be drawn, so this cancels all of that; the origin is then snapped to the
+/// device grid so the ink stays crisp and lands the same every frame.
+pub fn icon_centered(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    icon: &str,
+    font: egui::FontId,
+    color: Color32,
+) {
+    let galley = painter.layout_no_wrap(icon.to_owned(), font, color);
+    let ink = galley.mesh_bounds; // relative to the galley origin
+    let ppp = painter.pixels_per_point();
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let pos = center - ink.center().to_vec2();
+    painter.galley(egui::pos2(snap(pos.x), snap(pos.y)), galley, color);
 }
 
 /// Frameless icon button: neutral soft box on hover, glyph keeps its colour. Fills the row height.
@@ -231,19 +289,15 @@ pub fn qbtn_toggle(ui: &mut egui::Ui, icon: &str, active: bool, tip: &str) -> eg
         ui.painter().rect_filled(box_rect, r, p().acc_bg2);
     } else {
         // hover soft box fades in/out (~0.1s) — cheap, via egui's per-id animation
-        let t = if DIAG_BOXES {
-            1.0
-        } else {
-            ui.ctx().animate_bool(resp.id, resp.hovered())
-        };
+        let t = ui.ctx().animate_bool(resp.id, resp.hovered());
         if t > 0.0 {
             ui.painter()
                 .rect_filled(box_rect, r, p().acc_bg.gamma_multiply(t));
         }
     }
-    ui.painter().text(
+    icon_centered(
+        ui.painter(),
         rect.center(),
-        egui::Align2::CENTER_CENTER,
         icon,
         egui::FontId::proportional(ICON_GLYPH),
         p().text,
@@ -305,7 +359,7 @@ pub fn qchevron(ui: &mut egui::Ui, left: bool, tip: &str) -> egui::Response {
     let h = ui.max_rect().height();
     let size = Vec2::new(h, h); // square: a pair of arrows flush = 2 * row_h (see the reserve at the call sites)
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-    if resp.hovered() || DIAG_BOXES {
+    if resp.hovered() {
         let box_rect = rect;
         ui.painter()
             .rect_filled(box_rect, CornerRadius::same(crate::RADIUS_ICON), p().acc_bg);
@@ -368,9 +422,10 @@ pub fn tab_strip(
     let mut close = None;
     for (i, label) in labels.iter().enumerate() {
         let is_active = i == active;
+        // laid out once with a placeholder colour: it measures the cell AND paints the label
         let galley = ui
             .painter()
-            .layout_no_wrap(label.clone(), font.clone(), p().text);
+            .layout_no_wrap(label.clone(), font.clone(), Color32::PLACEHOLDER);
         // reserve the close-× width on every closable tab (not just the active one) so the
         // strip doesn't jump when the active tab changes
         let close_w = if closable { 6.0 + 12.0 } else { 0.0 };
@@ -410,7 +465,7 @@ pub fn tab_strip(
             );
             ui.painter()
                 .rect_filled(pill_rect, pill_radius, p().accent_soft);
-        } else if resp.hovered() || DIAG_BOXES {
+        } else if resp.hovered() {
             ui.painter().rect_filled(pill_rect, pill_radius, p().hover);
         }
         // glyph + label share ONE colour: a mark's `tint` (an error) colours the whole pill red;
@@ -447,11 +502,12 @@ pub fn tab_strip(
                 );
             }
         }
-        ui.painter().text(
-            egui::pos2(rect.left() + pad + mark_w, pill_rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            label,
-            font.clone(),
+        ui.painter().galley(
+            egui::pos2(
+                rect.left() + pad + mark_w,
+                pill_rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
             mk_col,
         );
         // close × on every tab (own hit-area so it doesn't trigger a tab switch) — always visible,
@@ -615,34 +671,6 @@ pub fn island_panel<R>(
         .set(bg, egui::Shape::rect_filled(rect, r, fill));
     crisp_border(ui.painter(), rect, p().border_strong);
     inner.inner
-}
-
-/// One form row — THE form law, hard numbers (Design Delta v2.2 §6): a 16px label line
-/// (`Small`/`text_dim`) → exactly 4px → the control → exactly 16px to the next row. Vertical
-/// item-spacing is zeroed inside so nothing pads the gaps — the label visually belongs to
-/// ITS control. Hand-rolled label+field stacks in forms are forbidden; use this.
-// dormant since the Connect modal went away; the next form (Go to Line…, Replace…) reuses it
-#[allow(dead_code)]
-pub fn form_row<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        ui.allocate_ui_with_layout(
-            Vec2::new(ui.available_width(), 16.0),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.label(
-                    egui::RichText::new(label)
-                        .color(p().text_dim)
-                        .size(crate::LABEL_SIZE),
-                )
-            },
-        );
-        ui.add_space(4.0);
-        let r = add(ui);
-        ui.add_space(16.0);
-        r
-    })
-    .inner
 }
 
 /// Paint the soft studio shadow under a hand-drawn island. Call BEFORE the island's fill —
@@ -841,34 +869,6 @@ pub fn secondary_button_w(ui: &mut egui::Ui, label: &str, enabled: bool, width: 
         text_col,
     );
     enabled && resp.clicked()
-}
-
-/// A bare single-line input sized to the shared field height, with the accent focus ring drawn
-/// over its border when it holds keyboard focus (Design System §6 Text fields). The caller paints
-/// the label and the gap; this is just the field, so spacing comes from the `SPACE_*` scale.
-// dormant since the Connect modal went away; the next form (Go to Line…, Replace…) reuses it
-#[allow(dead_code)]
-pub fn focus_field(
-    ui: &mut egui::Ui,
-    value: &mut String,
-    password: bool,
-    width: f32,
-) -> egui::Response {
-    let h = crate::theme::FIELD_H; // shared field height so a form's controls line up exactly
-    let mut te = egui::TextEdit::singleline(value)
-        .desired_width(width)
-        // the canonical field inset (never hugs the rounding) + vertical centring, so the text sits
-        // dead-centre like every combo / list row — one knob in theme.rs
-        .margin(crate::theme::field_margin())
-        .align(egui::Align2::LEFT_CENTER);
-    if password {
-        te = te.password(true);
-    }
-    let r = ui.add_sized(Vec2::new(width, h), te);
-    if r.has_focus() {
-        crisp_border_r(ui.painter(), r.rect, p().accent, RADIUS_CONTROL);
-    }
-    r
 }
 
 /// Snap a rect's edges to whole physical pixels. A `rect_filled` whose edge lands on a fractional
@@ -1209,17 +1209,24 @@ pub fn truncate_to_width(ui: &egui::Ui, text: &str, font_size: f32, max_w: f32) 
     if measure(text) <= max_w {
         return text.to_owned();
     }
+    // the width grows with the prefix, so bisect the longest prefix that fits with the ellipsis
+    // (one layout per step instead of one per character)
     let ell_w = measure("…");
     let chars: Vec<char> = text.chars().collect();
-    let mut n = chars.len();
-    while n > 0 {
-        let candidate: String = chars[..n].iter().collect();
-        if measure(&candidate) + ell_w <= max_w {
-            return format!("{candidate}…");
+    let fits = |n: usize| measure(&chars[..n].iter().collect::<String>()) + ell_w <= max_w;
+    let (mut lo, mut hi) = (0usize, chars.len()); // lo fits (empty), hi does not (the whole)
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
         }
-        n -= 1;
     }
-    "…".to_owned()
+    if lo == 0 {
+        return "…".to_owned();
+    }
+    format!("{}…", chars[..lo].iter().collect::<String>())
 }
 
 /// A compact dropdown — our own, not `egui::ComboBox`, so the open list is pixel-exact to the field
@@ -1402,4 +1409,186 @@ pub fn toolbar_divider(ui: &mut egui::Ui) {
         (cy - half)..=(cy + half),
         Stroke::new(1.0 / ui.ctx().pixels_per_point(), p().border),
     );
+}
+
+// ---- split button: a toolbar verb with a drop-down of related actions ------------------------
+
+/// The narrow drop-down arrow glued to the right of a toolbar verb (Execute): a 1px chevron in a
+/// 10px-wide cell of the full row height, with the icon buttons' hover box. Inert and dimmed when
+/// `!enabled`. Returns the click response — toggle an [`action_menu`] with it.
+pub fn split_arrow(ui: &mut egui::Ui, enabled: bool, tip: &str) -> egui::Response {
+    const W: f32 = 10.0;
+    let h = ui.max_rect().height();
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(W, h), sense);
+    let t = if enabled {
+        ui.ctx().animate_bool(resp.id, resp.hovered())
+    } else {
+        0.0
+    };
+    if t > 0.0 {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(crate::RADIUS_ICON),
+            p().acc_bg.gamma_multiply(t),
+        );
+    }
+    // the chevron: 7px wide, 4px tall, a 1px stroke, centred — pixel-snapped so it stays crisp
+    let pt = ui.painter();
+    let c = egui::pos2(
+        pt.round_to_pixel_center(rect.center().x),
+        pt.round_to_pixel_center(rect.center().y),
+    );
+    let col = if enabled { p().text } else { p().disabled };
+    let stroke = Stroke::new(1.0, col);
+    ui.painter().line_segment(
+        [egui::pos2(c.x - 3.5, c.y - 2.0), egui::pos2(c.x, c.y + 2.0)],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [egui::pos2(c.x, c.y + 2.0), egui::pos2(c.x + 3.5, c.y - 2.0)],
+        stroke,
+    );
+    resp.on_hover_text(tip)
+}
+
+/// One row of an [`action_menu`]: a glyph, a label, a one-line description and a shortcut hint.
+pub struct MenuAction<'a> {
+    pub glyph: &'a str,
+    pub label: &'a str,
+    pub desc: &'a str,
+    pub shortcut: &'a str,
+}
+
+/// A drop-down list of ACTIONS under a toolbar verb (the Execute split button). Every row reads
+/// as `label` over a dim one-line `desc`, with the glyph on the left and the shortcut on the
+/// right; a click runs it. `toggle` (the arrow's click this frame) opens/closes it; it also closes
+/// on a pick, Escape, or a press outside both the list and `button` (the verb + arrow). The open
+/// state lives in egui temp memory under `id`; the list hangs from `anchor` (top-left). Returns the
+/// picked row.
+pub fn action_menu(
+    ui: &mut egui::Ui,
+    id: &str,
+    anchor: egui::Pos2,
+    button: egui::Rect,
+    toggle: bool,
+    items: &[MenuAction<'_>],
+) -> Option<usize> {
+    const ROW_H: f32 = 40.0;
+    const PAD_X: f32 = crate::theme::SPACE_2;
+    const GLYPH_COL: f32 = 24.0;
+    const MIN_W: f32 = 280.0;
+    let open_id = ui.make_persistent_id(("action_menu", id));
+    let mut open = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+    if toggle {
+        open = !open;
+    }
+    let mut picked = None;
+    if open && !items.is_empty() {
+        let label_font = egui::FontId::proportional(crate::theme::BODY_SIZE);
+        let desc_font = egui::FontId::proportional(crate::theme::LABEL_SIZE);
+        // width: the widest label (+ its shortcut) / description, within sane bounds
+        let text_w = |ui: &egui::Ui, s: &str, f: &egui::FontId| -> f32 {
+            ui.fonts_mut(|fo| fo.layout_no_wrap(s.to_owned(), f.clone(), Color32::WHITE))
+                .size()
+                .x
+        };
+        let mut w: f32 = MIN_W;
+        for it in items {
+            let lw = text_w(ui, it.label, &label_font) + 24.0 + text_w(ui, it.shortcut, &desc_font);
+            let dw = text_w(ui, it.desc, &desc_font);
+            w = w.max(lw.max(dw) + PAD_X + GLYPH_COL + PAD_X);
+        }
+        let w = w.min(520.0).round();
+        let list_h = items.len() as f32 * ROW_H;
+        let area = egui::Area::new(ui.make_persistent_id(("action_menu_popup", id)))
+            .order(egui::Order::Foreground)
+            .fixed_pos(anchor)
+            .constrain(true)
+            .show(ui.ctx(), |ui| {
+                let (prect, _) = ui.allocate_exact_size(Vec2::new(w, list_h), egui::Sense::hover());
+                island_shadow_under(ui.painter(), prect);
+                island_box(ui.painter(), prect, p().ivory, RADIUS_ISLAND);
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(prect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                child.set_clip_rect(prect.shrink(1.0));
+                child.spacing_mut().item_spacing = Vec2::ZERO;
+                for (i, it) in items.iter().enumerate() {
+                    let (rr, rresp) =
+                        child.allocate_exact_size(Vec2::new(w, ROW_H), egui::Sense::click());
+                    // round the fill on the first row's top and the last row's bottom so it
+                    // follows the popup's rounded frame (as the combo list does)
+                    let fr = RADIUS_ISLAND;
+                    let cr = CornerRadius {
+                        nw: if i == 0 { fr } else { 0 },
+                        ne: if i == 0 { fr } else { 0 },
+                        sw: if i + 1 == items.len() { fr } else { 0 },
+                        se: if i + 1 == items.len() { fr } else { 0 },
+                    };
+                    if rresp.contains_pointer() {
+                        child.painter().rect_filled(rr, cr, p().hover);
+                    }
+                    let pt = child.painter();
+                    // glyph, centred in its column, in the verb's green (these are run actions)
+                    icon_centered(
+                        pt,
+                        egui::pos2(rr.left() + PAD_X + GLYPH_COL * 0.5, rr.center().y),
+                        it.glyph,
+                        egui::FontId::proportional(SM_ICON_GLYPH),
+                        p().ok,
+                    );
+                    let tx = rr.left() + PAD_X + GLYPH_COL;
+                    pt.text(
+                        egui::pos2(tx, rr.top() + 12.0),
+                        egui::Align2::LEFT_CENTER,
+                        it.label,
+                        label_font.clone(),
+                        p().text,
+                    );
+                    pt.text(
+                        egui::pos2(rr.right() - PAD_X, rr.top() + 12.0),
+                        egui::Align2::RIGHT_CENTER,
+                        it.shortcut,
+                        desc_font.clone(),
+                        p().text_dim,
+                    );
+                    pt.text(
+                        egui::pos2(tx, rr.top() + 28.0),
+                        egui::Align2::LEFT_CENTER,
+                        it.desc,
+                        desc_font.clone(),
+                        p().text_dim,
+                    );
+                    if rresp.clicked() {
+                        picked = Some(i);
+                    }
+                }
+                crisp_border(ui.painter(), prect, p().border_strong);
+            });
+        let popup_rect = area.response.rect;
+        if picked.is_some() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            open = false;
+        }
+        // a press outside both the list and the split button dismisses it
+        if ui.input(|i| i.pointer.any_pressed())
+            && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+            && !popup_rect.contains(pos)
+            && !button.contains(pos)
+        {
+            open = false;
+        }
+    } else {
+        open = false;
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
+    picked
 }
