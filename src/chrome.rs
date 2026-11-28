@@ -222,8 +222,9 @@ impl JustQueryApp {
                         // chips bring their own 4px accent padding, bare readings a 4px inset.
                         ui.spacing_mut().item_spacing.x = 1.0;
                         self.version_chip(ui, sz); // rightmost — links to the About/version page
-                                                   // editor status (SQL tabs) — right-to-left order: Encoding, EOL, Ln Col;
-                                                   // guarded by the editor check so a non-editor tab paints no orphan dividers
+
+                        // editor status (SQL tabs) — right-to-left order: Encoding, EOL, Ln Col;
+                        // guarded by the editor check so a non-editor tab paints no orphan dividers
                         if let Some(t) = self.cur().filter(|t| t.is_editor()) {
                             let (enc, eol) = match &t.doc {
                                 TabDoc::Ready(d) => (d.encoding_label.clone(), d.eol.label()),
@@ -236,7 +237,7 @@ impl JustQueryApp {
                             toolbar_divider(ui);
                             reading(
                                 ui,
-                                format!("Ln {} Col {}", self.cursor_ln, self.cursor_col),
+                                format!("Ln {} Col {}", self.caret_line, self.caret_col),
                                 p().text,
                             );
                         }
@@ -324,9 +325,9 @@ impl JustQueryApp {
         if !self.connected {
             return;
         }
-        let (_, _, color, tip) = crate::meta_manager_modal::scan_state(&self.collector_status);
-        let resp = crate::widgets::chip_button(ui, "scan", color, sz);
-        if resp.on_hover_text(tip).clicked() {
+        let state = crate::scan_tab::scan_state(&self.collector_status);
+        let resp = crate::widgets::chip_button(ui, "scan", state.color, sz);
+        if resp.on_hover_text(state.tooltip).clicked() {
             self.open_scan();
         }
     }

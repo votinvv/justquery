@@ -57,15 +57,6 @@ pub fn temp_file(ext: &str) -> PathBuf {
     temp_dir().join(format!("{pid}-{t}-{n}.{ext}"))
 }
 
-/// Description of an edit for listeners (the editor invalidates its cache from `start_line`).
-#[derive(Clone, Copy, Debug)]
-#[allow(dead_code)] // fields are the event's informational API
-pub struct ChangeEvent {
-    pub start_line: usize,
-    pub removed_lines: usize,
-    pub added_lines: usize,
-}
-
 /// A primitive reversible edit.
 struct EditItem {
     offset: usize,
@@ -129,8 +120,6 @@ pub struct Document {
 
     undo: Vec<Vec<EditItem>>,
     redo: Vec<Vec<EditItem>>,
-    open_txn: Option<Vec<EditItem>>,
-    compound_depth: usize,
     last_edit_time: Option<Instant>,
     last_edit_was_typing: bool,
 
@@ -167,8 +156,6 @@ impl Document {
             max_line_chars: 0,
             undo: Vec::new(),
             redo: Vec::new(),
-            open_txn: None,
-            compound_depth: 0,
             last_edit_time: None,
             last_edit_was_typing: false,
             line_cache: HashMap::new(),
@@ -449,7 +436,8 @@ impl Document {
             .map(|(_, ch)| ch)
             .collect();
         let c = col - lo; // index of the clicked char within the window
-                          // word under the click: the char at `c` or (as editors do) the one to its left
+
+        // word under the click: the char at `c` or (as editors do) the one to its left
         let start_local = if c < win.len() && is_word(win[c]) {
             c
         } else if c > 0 && c <= win.len() && is_word(win[c - 1]) {
@@ -518,63 +506,29 @@ impl Document {
     //  Edits
     // ====================================================================
 
-    /// Begin a compound operation (grouped into a single undo step).
-    #[allow(dead_code)] // public model API (used in tests)
-    pub fn begin_compound(&mut self) {
-        if self.compound_depth == 0 {
-            self.open_txn = Some(Vec::new());
-        }
-        self.compound_depth += 1;
-    }
-
-    #[allow(dead_code)]
-    pub fn end_compound(&mut self) {
-        if self.compound_depth == 0 {
-            return;
-        }
-        self.compound_depth -= 1;
-        if self.compound_depth == 0
-            && let Some(txn) = self.open_txn.take()
-            && !txn.is_empty()
-        {
-            self.diverge();
-            self.push_undo(txn);
-        }
-    }
-
-    /// Replace the text in the range `[start, end)` with `text`. Return the change event.
-    pub fn replace_range(&mut self, start: Pos, end: Pos, text: &str) -> ChangeEvent {
+    /// Replace the text in the range `[start, end)` with `text` (one undo step, or merged into
+    /// the current typing run). The first changed line accumulates for
+    /// [`Self::take_change_start`].
+    pub fn replace_range(&mut self, start: Pos, end: Pos, text: &str) {
         let a = self.pos_to_byte(start);
         let b = self.pos_to_byte(end);
         let (a, b) = if a <= b { (a, b) } else { (b, a) };
         let new = text.as_bytes().to_vec();
-        let (ev, old) = self.apply_primitive(a as usize, (b - a) as usize, &new);
+        let old = self.apply_primitive(a as usize, (b - a) as usize, &new);
         self.record(EditItem {
             offset: a as usize,
             old,
             new,
         });
-        ev
     }
 
-    /// Apply an edit to the buffer and the index; return (event, old bytes).
-    fn apply_primitive(
-        &mut self,
-        offset: usize,
-        old_len: usize,
-        new_bytes: &[u8],
-    ) -> (ChangeEvent, Vec<u8>) {
+    /// Apply an edit to the buffer and the index; return the bytes it replaced.
+    fn apply_primitive(&mut self, offset: usize, old_len: usize, new_bytes: &[u8]) -> Vec<u8> {
         let first_line = self.index.line_for_offset(offset as u64);
         let old = if old_len > 0 {
             self.pt.delete(offset, old_len)
         } else {
             Vec::new()
-        };
-        let removed_lines = if old_len > 0 {
-            // lines in old coordinates — counted from the removed bytes
-            memchr::memchr_iter(b'\n', &old).count()
-        } else {
-            0
         };
         if !new_bytes.is_empty() {
             self.pt.insert(offset, new_bytes);
@@ -608,14 +562,7 @@ impl Document {
         }
         self.invalidate_cache_from(first_line);
         self.change_start = Some(self.change_start.map_or(first_line, |c| c.min(first_line)));
-        (
-            ChangeEvent {
-                start_line: first_line,
-                removed_lines,
-                added_lines,
-            },
-            old,
-        )
+        old
     }
 
     /// Push a transaction onto the undo log, evicting the oldest while the log is over
@@ -661,10 +608,6 @@ impl Document {
 
     /// Put an edit into the undo log (with auto-merging of typing).
     fn record(&mut self, item: EditItem) {
-        if let Some(txn) = self.open_txn.as_mut() {
-            txn.push(item);
-            return;
-        }
         let now = Instant::now();
         let merged = self.try_merge_typing(&item, now);
         if !merged {
@@ -704,8 +647,18 @@ impl Document {
         true
     }
 
+    /// Drop the cached lines from `line` on (an edit shifted or changed them), keeping the byte
+    /// accounting in step — a stale count would trip the cache's byte cap long before its real
+    /// size got there.
     fn invalidate_cache_from(&mut self, line: usize) {
-        self.line_cache.retain(|&k, _| k < line);
+        let bytes = &mut self.line_cache_bytes;
+        self.line_cache.retain(|&k, (text, _)| {
+            let keep = k < line;
+            if !keep {
+                *bytes -= text.len();
+            }
+            keep
+        });
     }
 
     // ====================================================================
@@ -751,13 +704,13 @@ impl Document {
 
     fn revert(&mut self, item: EditItem) -> (EditItem, Pos) {
         // remove new, restore old
-        let (_, _) = self.apply_primitive(item.offset, item.new.len(), &item.old);
+        self.apply_primitive(item.offset, item.new.len(), &item.old);
         let pos = self.byte_to_pos((item.offset + item.old.len()) as u64);
         (item, pos)
     }
 
     fn reapply(&mut self, item: EditItem) -> (EditItem, Pos) {
-        let (_, _) = self.apply_primitive(item.offset, item.old.len(), &item.new);
+        self.apply_primitive(item.offset, item.old.len(), &item.new);
         let pos = self.byte_to_pos((item.offset + item.new.len()) as u64);
         (item, pos)
     }
@@ -862,6 +815,7 @@ impl Document {
         self.origin_path = Some(path.to_owned());
         self.owns_origin = false;
         self.line_cache.clear();
+        self.line_cache_bytes = 0;
         // do not rebuild the line index: the content has not changed
         Ok(())
     }
@@ -1005,7 +959,8 @@ mod tests {
     fn max_line_chars_counts_display_chars() {
         // Cyrillic is 2 bytes/char but 1 column wide — the h-scroll extent must be in CHARS, not bytes.
         assert_eq!(doc_from("привет").max_line_chars(), 6); // 6 chars, 12 bytes
-                                                            // the longest line wins and its EOL (\r\n) is excluded
+
+        // the longest line wins and its EOL (\r\n) is excluded
         assert_eq!(doc_from("ab\r\nпривет\r\nx").max_line_chars(), 6);
         // grows as a longer line is typed
         let mut d = doc_from("a");
@@ -1019,17 +974,19 @@ mod tests {
     }
 
     #[test]
-    fn compound_groups_edits() {
-        let mut d = doc_from("abc");
-        d.begin_compound();
-        d.replace_range((0, 0), (0, 1), "X");
-        d.replace_range((0, 2), (0, 3), "Y");
-        d.end_compound();
-        assert_eq!(d.full_text(), "XbY");
-        d.undo();
-        assert_eq!(d.full_text(), "abc");
-        d.redo();
-        assert_eq!(d.full_text(), "XbY");
+    fn line_cache_byte_count_follows_invalidation() {
+        // The cache's byte counter must drop with the lines an edit invalidates — it used to only
+        // grow, so ordinary typing kept tripping the byte cap and flushing the whole cache.
+        let mut d = doc_from("aaaa\nbbbb\ncccc");
+        for n in 0..3 {
+            d.get_line(n);
+        }
+        assert_eq!(d.line_cache_bytes, 12);
+        d.replace_range((1, 0), (1, 0), "x"); // invalidates lines 1.. (line 0 stays cached)
+        assert_eq!(d.line_cache_bytes, 4);
+        assert_eq!(d.get_line(1), "xbbbb");
+        let cached: usize = d.line_cache.values().map(|(text, _)| text.len()).sum();
+        assert_eq!(d.line_cache_bytes, cached);
     }
 
     #[test]

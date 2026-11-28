@@ -1,6 +1,6 @@
-//!
-//! Native Win32 Open/Save file dialogs via `comdlg32` (no extra crates, Windows-only).
-//! Dialog strings and the format filter are per-project, from [`crate::brand`].
+//! Native Win32 helpers (no extra crates, Windows-only): the Open / Save file dialogs
+//! (`comdlg32`; their strings and the format filter come from [`crate::brand`]), the
+//! startup-failure message box and the local wall-clock time.
 
 #![allow(non_snake_case)]
 
@@ -52,6 +52,7 @@ fn owner_window() -> isize {
     // SAFETY: GetActiveWindow takes no arguments and only reads the calling thread's state.
     unsafe { GetActiveWindow() }
 }
+
 #[repr(C)]
 struct SystemTimeW {
     year: u16,
@@ -68,20 +69,27 @@ struct SystemTimeW {
 unsafe extern "system" {
     fn GetLocalTime(lp: *mut SystemTimeW);
 }
-/// Local wall-clock time as "HH:MM:SS" (e.g. the connection-established timestamp in the Session tab).
+
+/// The local wall-clock time.
+fn local_time() -> SystemTimeW {
+    // SAFETY: an all-zero SystemTimeW is a valid value (plain integers), and GetLocalTime only
+    // writes that fixed-size, stack-allocated struct.
+    unsafe {
+        let mut st: SystemTimeW = std::mem::zeroed();
+        GetLocalTime(&mut st);
+        st
+    }
+}
+
+/// Local wall-clock time as "HH:MM:SS" (the activity log, the Session block's "Since").
 pub fn now_hms() -> String {
-    // SAFETY: GetLocalTime writes to a fixed-size stack-allocated SystemTimeW;
-    // the struct is zeroed via mem::zeroed() and is valid for the API's output.
-    let mut st: SystemTimeW = unsafe { std::mem::zeroed() };
-    unsafe { GetLocalTime(&mut st) };
+    let st = local_time();
     format!("{:02}:{:02}:{:02}", st.hour, st.minute, st.second)
 }
 
 /// Local wall-clock as "YYYY-MM-DD HH:MM:SS" (timestamp for the startup-error log).
 pub fn now_datetime() -> String {
-    // SAFETY: same as now_hms — zeroed struct is valid for GetLocalTime output.
-    let mut st: SystemTimeW = unsafe { std::mem::zeroed() };
-    unsafe { GetLocalTime(&mut st) };
+    let st = local_time();
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
         st.year, st.month, st.day, st.hour, st.minute, st.second
@@ -93,11 +101,6 @@ pub fn now_datetime() -> String {
 /// to, and `run_native` may fail before any window exists — without this the process would just
 /// vanish on launch (the exact "nothing happens" symptom on machines lacking OpenGL).
 pub fn message_box(title: &str, text: &str) {
-    let wide = |s: &str| {
-        s.encode_utf16()
-            .chain(std::iter::once(0))
-            .collect::<Vec<u16>>()
-    };
     let (text_w, title_w) = (wide(text), wide(title));
     const MB_OK: u32 = 0x0000_0000;
     const MB_ICONERROR: u32 = 0x0000_0010;

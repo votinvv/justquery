@@ -131,8 +131,8 @@ pub(crate) const NULL_DISPLAY: &str = "—";
 /// (non-empty) makes it Refresh-able.
 pub(crate) struct ResultSet {
     pub title: String,
-    pub gm: grid::GridModel, // columns / widths / order — the grid model
-    pub rows: Vec<Row>,      // every row fetched SO FAR (a lazy grid grows this on demand)
+    pub grid: grid::GridModel, // columns / widths / order — the grid model
+    pub rows: Vec<Row>,        // every row fetched SO FAR (a lazy grid grows this on demand)
     // ---- lazy fetch (a statement streamed on demand via COPY TO STDOUT) ----
     pub lazy: bool, // this grid is a live lazy stream (fetch buttons apply) vs a fully-buffered grid
     pub fetching: bool, // a fetch command is in flight (buttons disabled until it settles)
@@ -185,7 +185,7 @@ impl ResultSet {
         let col_order = (0..columns.len()).collect();
         Self {
             title: String::new(),
-            gm: grid::GridModel {
+            grid: grid::GridModel {
                 columns,
                 widths,
                 col_order,
@@ -296,6 +296,22 @@ impl ResultSet {
         self.view = idx;
     }
 
+    /// A fetch of this sheet settled (a page landed, or the stream ended): the spinner stops,
+    /// the first settle stamps the sheet's cumulative load time (`run_elapsed` — run start → now),
+    /// and an incremental fetch folds its own duration into `fetch_elapsed`. Returns whether
+    /// this was the sheet's FIRST page.
+    pub(crate) fn settle_fetch(&mut self, run_elapsed: Option<std::time::Duration>) -> bool {
+        self.fetching = false;
+        let first_page = self.load_elapsed.is_none();
+        if first_page {
+            self.load_elapsed = run_elapsed;
+        }
+        if let Some(started) = self.fetch_started.take() {
+            self.fetch_elapsed += started.elapsed();
+        }
+        first_page
+    }
+
     /// Map a visible row index to its underlying `rows` index (identity when unsorted, and for
     /// rows appended after the last sort — they follow in arrival order).
     #[inline]
@@ -356,7 +372,7 @@ pub(crate) enum ResultTab {
     /// A data grid: SQL result set, or a one-row command/error status.
     Data(ResultSet),
     /// The search-results sheet (labelled "Find") — clicking a row jumps to that editor line.
-    Probe(proc::Results),
+    Find(proc::Results),
 }
 
 /// The live lazy grid served by stream `stream` in a panel, if any — the target for that
@@ -367,6 +383,21 @@ pub(crate) fn lazy_grid_by_stream(panel: &mut [ResultTab], stream: u32) -> Optio
         ResultTab::Data(rs) if rs.lazy && rs.stream == stream => Some(rs),
         _ => None,
     })
+}
+
+/// Cumulative load time of the last data sheet among the first `upto` sheets of a panel (zero
+/// when there is none). A sheet's `load_elapsed` counts from the START of its run, so
+/// subtracting this from the next sheet's leaves that statement's own execution time.
+pub(crate) fn load_elapsed_before(panel: &[ResultTab], upto: usize) -> std::time::Duration {
+    panel
+        .iter()
+        .take(upto)
+        .filter_map(|sheet| match sheet {
+            ResultTab::Data(rs) => rs.load_elapsed,
+            ResultTab::Find(_) => None,
+        })
+        .next_back()
+        .unwrap_or_default()
 }
 
 /// Whether any sheet of the panel still has a fetch in flight — with several parked streams

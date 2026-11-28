@@ -4,7 +4,7 @@
 //! plumbing stay in [`crate::connections`].
 
 use crate::connections::{
-    connect_client_probed, name_key, now_ms, parse_port, save, spawn_cancel, try_connect,
+    connect_client_probed, name_key, now_ms, parse_port, save, spawn_cancel, test_connection,
     ConnParams, Connection,
 };
 use crate::theme::p;
@@ -13,7 +13,7 @@ use crate::widgets::{
     primary_button_w, qbtn_off_sm, qbtn_sm, secondary_button_w, select_click, show_modal,
     style_scrollbar, subbar, uniform_button_width,
 };
-use crate::{ic, theme, JustQueryApp, PendingConn, Tab, TabKind};
+use crate::{ic, theme, JustQueryApp, PendingConn, SessionInfo, Tab, TabKind};
 use crate::{SPACE_2, SPACE_3, SPACE_4, SPACE_5};
 use eframe::egui;
 use egui::{Align, Layout, Margin, RichText};
@@ -166,54 +166,45 @@ impl JustQueryApp {
     /// field, focus → blur) — not egui's per-field buffer. A locked page (the active live
     /// connection) has nothing to undo: its form is read-only.
     pub(crate) fn conn_tab_undo(&mut self) {
-        let idx = self.active_tab;
-        let active_id = self.active_conn_id;
-        if let Some(t) = self.tabs.get_mut(idx) {
-            let TabKind::Connection(c) = &mut t.kind else {
-                return;
-            };
-            if active_id == Some(c.id) {
-                return; // the active connection's form is locked (its server lost or not)
-            }
-            // force-close the open edit session first — in-progress typing is itself a step
-            conn_step_session(
-                &mut t.conn_session,
-                &mut t.conn_undo,
-                &mut t.conn_redo,
-                c,
-                None,
-            );
-            if let Some(prev) = t.conn_undo.pop() {
-                t.conn_redo.push(c.clone());
-                conn_apply_form(c, &prev);
-            }
-        }
+        self.conn_tab_history_step(false);
     }
 
     /// Ctrl+Shift+Z / Ctrl+Y on a connection page: redo a form step. If closing the open edit
     /// session commits a fresh change, THIS press just does that (classic redo-after-edit is
     /// unavailable) — the redo stack was cleared by the commit.
     pub(crate) fn conn_tab_redo(&mut self) {
-        let idx = self.active_tab;
+        self.conn_tab_history_step(true);
+    }
+
+    /// One step through the active connection page's form history: back (`redo == false`) or
+    /// forward. The form being replaced goes onto the opposite stack.
+    fn conn_tab_history_step(&mut self, redo: bool) {
         let active_id = self.active_conn_id;
-        if let Some(t) = self.tabs.get_mut(idx) {
-            let TabKind::Connection(c) = &mut t.kind else {
-                return;
-            };
-            if active_id == Some(c.id) {
-                return; // the active connection's form is locked (its server lost or not)
-            }
-            conn_step_session(
-                &mut t.conn_session,
-                &mut t.conn_undo,
-                &mut t.conn_redo,
-                c,
-                None,
-            );
-            if let Some(next) = t.conn_redo.pop() {
-                t.conn_undo.push(c.clone());
-                conn_apply_form(c, &next);
-            }
+        let Some(t) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        let TabKind::Connection(c) = &mut t.kind else {
+            return;
+        };
+        if active_id == Some(c.id) {
+            return; // the active connection's form is locked (its server lost or not)
+        }
+        // force-close the open edit session first — in-progress typing is itself a step
+        conn_step_session(
+            &mut t.conn_session,
+            &mut t.conn_undo,
+            &mut t.conn_redo,
+            c,
+            None,
+        );
+        let (from, onto) = if redo {
+            (&mut t.conn_redo, &mut t.conn_undo)
+        } else {
+            (&mut t.conn_undo, &mut t.conn_redo)
+        };
+        if let Some(form) = from.pop() {
+            onto.push(c.clone());
+            conn_apply_form(c, &form);
         }
     }
 
@@ -260,25 +251,29 @@ impl JustQueryApp {
         ssl: Option<bool>,
     ) {
         // drop any existing tab session connections so they re-open lazily with the new
-        // credentials (no tabs are running here: the busy guard in connect_from_page already
-        // prompted, or reset_all_sessions cleared them), and any running metadata workers/store
+        // credentials, and any running metadata workers/store. A tab still busy here was
+        // confirmed by the "Kill & connect" prompt: its statement is ended over the OLD control
+        // connection first (replaced right below) — the cancel alone may never land.
+        self.terminate_tab_backends(false);
         self.reset_all_sessions();
         self.stop_meta_actors();
         self.control = Some(crate::control::start(client, ctx.clone()));
-        self.main_pid = pid;
-        self.main_conn_since = Some(crate::dialog::now_hms());
-        self.main_ssl = ssl;
+        self.conn_params = self.pending_params.take();
+        self.session_info = self.conn_params.as_ref().map(|params| SessionInfo {
+            server: format!("{}:{}", params.host, params.port),
+            database: params.db.clone(),
+            user: params.user.clone(),
+            pid,
+            ssl,
+            since: crate::dialog::now_hms(),
+        });
         self.connected = true;
         self.conn_lost = None;
         self.active_label = std::mem::take(&mut self.pending_label);
         self.active_conn_id = self.pending_conn_id.take();
-        self.conn_params = self.pending_params.take();
-        // sync the staged Scan-tab buffers to the new connection's persisted settings
-        if let Some(s) = &self.pending_meta_settings {
-            self.edit_interval = s.interval;
-            self.edit_budget = s.budget;
-            self.edit_idle = s.idle;
-            self.edit_schemas = s.schemas.clone();
+        // sync the Scan tab's staged settings to the new connection's persisted ones
+        if let Some(settings) = &self.pending_meta_settings {
+            self.scan_draft = crate::metadata::ScanDraft::from(settings);
         }
         self.pending_connect = None; // staged target consumed
         self.start_meta_actors(); // begin background metadata collection
@@ -401,8 +396,8 @@ impl JustQueryApp {
     /// Abort every tab's long-running SQL queries with a server CancelRequest and reset their
     /// sessions. Without the cancel the worker stays blocked in `run_statement` until the server
     /// replies (zombie thread + a busy server session) while the tabs are torn down en masse on
-    /// reconnect/disconnect.
-    fn reset_all_sessions(&mut self) {
+    /// reconnect / disconnect / exit.
+    pub(crate) fn reset_all_sessions(&mut self) {
         for t in &mut self.tabs {
             t.reset_session(); // fires the CancelRequest of an in-flight query itself
         }
@@ -415,7 +410,7 @@ impl JustQueryApp {
         self.control = None;
         self.connected = false;
         self.conn_lost = Some(reason);
-        self.main_ssl = None;
+        // `session_info` stays: the page shows which session was lost, next to the reason
         self.conn_params = None;
         self.reset_all_sessions();
         self.stop_meta_actors();
@@ -424,12 +419,13 @@ impl JustQueryApp {
     /// Drop the control connection and every tab's session connection, clearing all connected
     /// state (including the header label).
     fn disconnect_now(&mut self) {
+        // a statement still executing (the "Kill & disconnect" branch) is ended over the control
+        // connection — queued before the handle drops, so its thread still delivers it
+        self.terminate_tab_backends(false);
         self.control = None; // dropping the handle closes the control connection
         self.connected = false;
         self.conn_lost = None; // deliberate disconnect → the chip shows nothing, not red
-        self.main_pid = None;
-        self.main_conn_since = None;
-        self.main_ssl = None;
+        self.session_info = None;
         self.conn_params = None;
         self.active_label.clear();
         // drop every tab's session connection and abandon any in-flight query
@@ -503,8 +499,8 @@ impl JustQueryApp {
     /// The Connection Manager side panel (toggled from the toolbar): connection list + New /
     /// Connect / Disconnect / Delete. Single click selects (Ctrl/Shift multi-select);
     /// double-click opens a settings tab; renaming lives on that tab (not inline in the list).
-    pub(crate) fn database_manager_panel(&mut self, ui: &mut egui::Ui) {
-        if self.left_panel != Some(crate::LeftPanel::Database) {
+    pub(crate) fn connection_manager_panel(&mut self, ui: &mut egui::Ui) {
+        if self.left_panel != Some(crate::LeftPanel::Connections) {
             return;
         }
         let mut add = false;
@@ -512,15 +508,14 @@ impl JustQueryApp {
         let mut sel_connect: Option<Connection> = None; // toolbar ▶ → connect to this one
         let mut sel_disconnect = false; // toolbar lightning → disconnect the active connection
         let mut open_cid: Option<u64> = None; // connection to open on a double-click
-                                              // Blank the resize line for this panel's ui (see widgets::hush_resize_line). The dock width
-                                              // is shared by both managers via the common panel id "left_panel".
+
+        // the dock width is shared by every manager via the common panel id "left_panel"
         let closed = crate::widgets::manager_dock(ui, "Connection Manager", |ui| {
             // work-area toolbar — a chrome strip under the header: New "+", then the
             // per-selection connection verbs ▶ Connect / lightning Disconnect (the same verbs
             // and guards as the connection's settings page, scoped to the manager's selection
             // instead of the active tab), then Delete. One uniform icon gap throughout — no
             // group separators (the strip is small; grouping reads from the order itself).
-            // Export has no button here: it's the toolbar's Save As on the connection tab.
             subbar(ui, "dbmgr_toolbar", crate::CHROME_GUTTER as i8, |ui| {
                 if qbtn_sm(ui, ic::PLUS, p().text, "New connection").clicked() {
                     add = true;
@@ -604,9 +599,10 @@ impl JustQueryApp {
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.spacing_mut().item_spacing.y = 0.0; // tight rows — no gap between connections
-                                                                       // (id, name, dirty): a connection whose open settings tab
-                                                                       // carries unsaved edits reads "name *" — the tab-title
-                                                                       // convention, mirrored in the list
+
+                                // (id, name, dirty): a connection whose open settings tab
+                                // carries unsaved edits reads "name *" — the tab-title
+                                // convention, mirrored in the list
                                 let conns: Vec<(u64, String, bool)> = self
                                     .connections
                                     .iter()
@@ -693,7 +689,6 @@ impl JustQueryApp {
             // connection. The tab goes dirty as the fields are filled; Save persists them.
             let mut c = Connection {
                 name: self.next_new_conn_name(),
-                port: String::new(), // Default carries "5432" — a new entry starts truly empty
                 ..Default::default()
             };
             // id + creation stamp: sorts after existing connections (and persists)
@@ -733,26 +728,14 @@ impl JustQueryApp {
 
     /// Open (or focus) an editor tab that edits the given connection.
     pub(crate) fn open_conn_tab(&mut self, conn: Connection) {
-        if let Some(i) = self
-            .tabs
-            .iter()
-            .position(|t| t.conn().is_some_and(|c| c.id == conn.id))
-        {
-            self.active_tab = i;
-            self.focus_editor = true;
-            return;
+        if !self.select_tab(|t| t.conn().is_some_and(|c| c.id == conn.id)) {
+            let title = if conn.name.is_empty() {
+                "New connection".to_owned()
+            } else {
+                conn.name.clone()
+            };
+            self.push_tab(title, TabKind::Connection(conn));
         }
-        let title = if conn.name.is_empty() {
-            "New connection".to_owned()
-        } else {
-            conn.name.clone()
-        };
-        let id = self.next_tab_id;
-        self.next_tab_id += 1;
-        let mut tab = Tab::new(id, title);
-        tab.kind = TabKind::Connection(conn);
-        self.tabs.push(tab);
-        self.active_tab = self.tabs.len() - 1;
         self.focus_editor = true;
     }
 
@@ -850,7 +833,7 @@ impl JustQueryApp {
         self.test_result = None;
         std::thread::spawn(move || {
             let res = match parse_port(&c.port) {
-                Ok(p) => try_connect(c.host.trim(), p, c.db.trim(), c.user.trim(), &c.password),
+                Ok(p) => test_connection(c.host.trim(), p, c.db.trim(), c.user.trim(), &c.password),
                 Err(e) => Err(e),
             };
             let _ = tx.send(res);
@@ -1080,14 +1063,11 @@ impl JustQueryApp {
         crate::request_poll(ctx);
     }
 
-    /// The connection-settings page: the form on the data sheet, plus a footer with the page
-    /// actions (Test connection · Save). All of the page's actions live here in the footer (they
-    /// used to be mirrored into the toolbar, but the toolbar is now a static strip shared by every
-    /// tab, and a connection tab adds nothing to it).
+    /// The connection-settings page: the form on the data sheet and, for the active connection,
+    /// the live Session block. The page carries no buttons of its own — its actions (Save ·
+    /// Connect / Disconnect · Test connection) are the main toolbar's verbs.
     pub(crate) fn connection_tab(&mut self, ui: &mut egui::Ui) {
         let idx = self.active_tab.min(self.tabs.len().saturating_sub(1));
-        // Actions (Save · Test connection) live on the main toolbar now — the page carries no
-        // buttons of its own (a Page only ever holds clickable content, never widget buttons).
         // the form field holding focus this frame (its ordinal) — reported by the rows below,
         // consumed by the tab-level undo's session bookkeeping after the panel
         let mut focused_field: Option<usize> = None;
@@ -1097,10 +1077,31 @@ impl JustQueryApp {
         let active_id = self.active_conn_id;
         let lost = self.conn_lost.clone();
         let broken = lost.is_some();
-        let conn_params = self.conn_params.clone();
-        let main_pid = self.main_pid;
-        let main_since = self.main_conn_since.clone();
-        let main_ssl = self.main_ssl;
+        // the Session block's two columns of (label, value); "—" stands for a value that is
+        // unknown (a failed probe) or gone
+        let dash = || "—".to_owned();
+        let session_block: [[(&str, String); 3]; 2] = match &self.session_info {
+            Some(info) => [
+                [
+                    ("Server", info.server.clone()),
+                    ("Database", info.database.clone()),
+                    ("Since", info.since.clone()),
+                ],
+                [
+                    ("User", info.user.clone()),
+                    ("Pid", info.pid.map_or_else(dash, |pid| pid.to_string())),
+                    (
+                        "SSL",
+                        info.ssl
+                            .map_or_else(dash, |ssl| if ssl { "on" } else { "off" }.to_owned()),
+                    ),
+                ],
+            ],
+            None => [
+                [("Server", dash()), ("Database", dash()), ("Since", dash())],
+                [("User", dash()), ("Pid", dash()), ("SSL", dash())],
+            ],
+        };
 
         egui::CentralPanel::default()
             .frame(
@@ -1248,51 +1249,12 @@ impl JustQueryApp {
                                                 );
                                             });
                                         };
-                                        let pp = conn_params.as_ref();
                                         ui.columns(2, |cols| {
-                                            kv(
-                                                &mut cols[0],
-                                                "Server",
-                                                format!(
-                                                    "{}:{}",
-                                                    pp.map(|p| p.host.clone()).unwrap_or_default(),
-                                                    pp.map(|p| p.port.clone()).unwrap_or_default(),
-                                                ),
-                                            );
-                                            kv(
-                                                &mut cols[0],
-                                                "Database",
-                                                pp.map(|p| p.db.clone())
-                                                    .unwrap_or_else(|| "—".to_owned()),
-                                            );
-                                            kv(
-                                                &mut cols[0],
-                                                "Since",
-                                                main_since
-                                                    .clone()
-                                                    .unwrap_or_else(|| "—".to_owned()),
-                                            );
-                                            kv(
-                                                &mut cols[1],
-                                                "User",
-                                                pp.map(|p| p.user.clone())
-                                                    .unwrap_or_else(|| "—".to_owned()),
-                                            );
-                                            kv(
-                                                &mut cols[1],
-                                                "Pid",
-                                                main_pid
-                                                    .map(|n| n.to_string())
-                                                    .unwrap_or_else(|| "—".to_owned()),
-                                            );
-                                            kv(
-                                                &mut cols[1],
-                                                "SSL",
-                                                main_ssl
-                                                    .map(|b| if b { "on" } else { "off" })
-                                                    .unwrap_or("—")
-                                                    .to_owned(),
-                                            );
+                                            for (col, rows) in cols.iter_mut().zip(&session_block) {
+                                                for (label, value) in rows {
+                                                    kv(col, label, value.clone());
+                                                }
+                                            }
                                         });
                                     }
                                 }

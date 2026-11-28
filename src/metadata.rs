@@ -8,7 +8,11 @@ use crate::theme::p;
 use crate::widgets::{
     empty_hint, manager_row, qbtn_off_sm, qbtn_sm, select_click, style_scrollbar, subbar,
 };
-use crate::{ic, JustQueryApp, LeftPanel, Tab, TabKind};
+use crate::{ic, JustQueryApp, LeftPanel, TabKind};
+use eframe::egui;
+use egui::{Margin, RichText};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::RwLock;
 
 /// Icon glyph for an object-type folder / its leaf objects.
 fn kind_icon(kind: &str) -> &'static str {
@@ -21,10 +25,6 @@ fn kind_icon(kind: &str) -> &'static str {
         _ => ic::OBJ_OTHER,
     }
 }
-use eframe::egui;
-use egui::{Margin, RichText};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
 
 /// Display order of the object-type folders within a schema.
 pub(crate) const FOLDER_ORDER: &[&str] = &[
@@ -66,7 +66,46 @@ impl Default for CollectorSettings {
     }
 }
 
-/// Status the collector reports (drives the status-bar indicator + the manager modal).
+/// The Scan tab's staged settings: edited freely on the page, pushed to the running collector
+/// and persisted with the connection only on Apply (the toolbar Save).
+#[derive(Clone, PartialEq)]
+pub(crate) struct ScanDraft {
+    pub interval: u64,                // seconds, pause between scans
+    pub budget: usize,                // max objects + attributes
+    pub idle: u64,                    // seconds of inactivity before the scanner sleeps
+    pub schemas: Option<Vec<String>>, // None = all schemas
+}
+
+impl Default for ScanDraft {
+    fn default() -> Self {
+        Self::from(&CollectorSettings::default())
+    }
+}
+
+impl From<&CollectorSettings> for ScanDraft {
+    fn from(s: &CollectorSettings) -> Self {
+        Self {
+            interval: s.interval,
+            budget: s.budget,
+            idle: s.idle,
+            schemas: s.schemas.clone(),
+        }
+    }
+}
+
+impl From<&crate::connections::Connection> for ScanDraft {
+    /// What is persisted on a saved connection.
+    fn from(c: &crate::connections::Connection) -> Self {
+        Self {
+            interval: c.meta_interval,
+            budget: c.meta_budget,
+            idle: c.meta_idle,
+            schemas: c.meta_schemas.clone(),
+        }
+    }
+}
+
+/// Status the collector reports (drives the status-bar chip + the Scan tab).
 #[derive(Clone, Default)]
 pub(crate) struct CollectorStatus {
     pub stopped: bool, // parked (user-disabled or over budget) — resumes only via Enable scan
@@ -116,7 +155,7 @@ impl SharedStore {
 }
 
 /// One column of a relation, shown on the metadata tab.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MetaCol {
     pub name: String,
     pub ty: String,
@@ -147,13 +186,8 @@ impl JustQueryApp {
             return;
         };
         let settings = self.pending_meta_settings.take().unwrap_or_default();
-        let shared = std::sync::Arc::new(SharedStore::default());
-        self.meta_store = shared.clone();
-        self.meta_view = MetaStore::default();
-        self.meta_view_gen = 0;
-        self.collector_status = CollectorStatus::default();
-        self.collector_log.clear();
-        self.meta_schema_sel = None;
+        self.reset_meta_state();
+        let shared = std::sync::Arc::clone(&self.meta_store);
         // details: page attributes get an 8s statement timeout; the socket idles closed after the
         // same inactivity window as the scanner (updates on the next reconnect)
         self.details = Some(crate::meta_details::start(
@@ -182,6 +216,12 @@ impl JustQueryApp {
                 m.state = MetaState::Failed("disconnected before the columns arrived".to_owned());
             }
         }
+        self.reset_meta_state();
+    }
+
+    /// A blank metadata slate: a fresh shared store (the old one may still be held by a
+    /// collector thread on its way out), an empty tree snapshot, status and activity log.
+    fn reset_meta_state(&mut self) {
         self.meta_store = std::sync::Arc::new(SharedStore::default());
         self.meta_view = MetaStore::default();
         self.meta_view_gen = 0;
@@ -190,8 +230,8 @@ impl JustQueryApp {
         self.meta_schema_sel = None;
     }
 
-    /// Append a line to the scanner activity log (shown in the Scan modal), capped to 200.
-    pub(crate) fn log_monitor(&mut self, text: String) {
+    /// Append a line to the scanner activity log (shown on the Scan tab), capped to 200.
+    pub(crate) fn log_scan_event(&mut self, text: String) {
         self.push_collector_log(LogLine {
             time: crate::dialog::now_hms(),
             text,
@@ -207,11 +247,24 @@ impl JustQueryApp {
     }
 
     /// Snapshot the live shared store into the displayed view (`meta_view`), capturing its
-    /// generation under the same read lock so the pair stays consistent.
+    /// generation under the same read lock so the pair stays consistent. A schema selection the
+    /// new snapshot no longer has falls back to `public`, else to the first schema.
     fn snapshot_meta_view(&mut self) {
         if let Ok(s) = self.meta_store.store.read() {
             self.meta_view = s.clone();
             self.meta_view_gen = self.meta_store.generation(); // read under the lock → consistent
+        }
+        let schemas = &self.meta_view.schemas;
+        if self
+            .meta_schema_sel
+            .as_ref()
+            .is_none_or(|selected| !schemas.contains(selected))
+        {
+            self.meta_schema_sel = schemas
+                .iter()
+                .find(|s| s.as_str() == "public")
+                .or_else(|| schemas.first())
+                .cloned();
         }
     }
 
@@ -238,20 +291,6 @@ impl JustQueryApp {
             && self.meta_view.objects.is_empty()
         {
             self.snapshot_meta_view();
-            // pick a sensible default schema (public, else the first)
-            if self
-                .meta_schema_sel
-                .as_ref()
-                .is_none_or(|s| !self.meta_view.schemas.contains(s))
-            {
-                self.meta_schema_sel = self
-                    .meta_view
-                    .schemas
-                    .iter()
-                    .find(|s| s.as_str() == "public")
-                    .cloned()
-                    .or_else(|| self.meta_view.schemas.first().cloned());
-            }
         }
         if let Some(st) = new_status {
             self.collector_status = st;
@@ -287,41 +326,31 @@ impl JustQueryApp {
 
     /// Open (or focus) a metadata tab for an object, kicking off its attribute fetch for relations.
     pub(crate) fn open_meta_object(&mut self, schema: String, name: String, kind: String) {
-        if let Some(i) = self.tabs.iter().position(|t| {
+        let is_same_object = |t: &crate::Tab| {
             t.meta()
                 .is_some_and(|m| m.schema == schema && m.name == name && m.kind == kind)
-        }) {
-            self.active_tab = i;
+        };
+        if self.select_tab(is_same_object) {
             return;
         }
-        let mut log_line: Option<String> = None;
-        let state = if is_relation(&kind) {
-            if let Some(h) = &self.details {
-                let rid = self.meta_req_seq;
-                self.meta_req_seq += 1;
-                h.columns(rid, schema.clone(), name.clone());
-                log_line = Some(format!("lookup {schema}.{name}")); // record the detail request
-                MetaState::Loading(rid)
-            } else {
-                MetaState::Failed("Not connected to a database.".to_owned())
-            }
-        } else {
+        let state = if !is_relation(&kind) {
             MetaState::NoColumns
+        } else if let Some(details) = &self.details {
+            let req_id = self.meta_req_seq;
+            self.meta_req_seq += 1;
+            details.columns(req_id, schema.clone(), name.clone());
+            self.log_scan_event(format!("lookup {schema}.{name}")); // record the detail request
+            MetaState::Loading(req_id)
+        } else {
+            MetaState::Failed("Not connected to a database.".to_owned())
         };
-        if let Some(t) = log_line {
-            self.log_monitor(t);
-        }
-        let id = self.next_tab_id;
-        self.next_tab_id += 1;
-        let mut tab = Tab::new(id, name.clone());
-        tab.kind = TabKind::Meta(MetaObject {
+        let object = MetaObject {
             schema,
-            name,
+            name: name.clone(),
             kind,
             state,
-        });
-        self.tabs.push(tab);
-        self.active_tab = self.tabs.len() - 1;
+        };
+        self.push_tab(name, TabKind::Meta(object));
     }
 
     /// The Metadata Manager side panel: schema dropdown + Refresh, then a type→object tree drawn
@@ -362,7 +391,7 @@ impl JustQueryApp {
                     qbtn_off_sm(ui, ic::REFRESH, "Refresh (connect first)");
                 }
                 // schema dropdown — fills the remaining width so the panel shrinks to
-                // the same minimum as the Database Manager; disabled with no connection
+                // the same minimum as the Connection Manager; disabled with no connection
                 let schemas = self.meta_view.schemas.clone();
                 let cur = self
                     .meta_schema_sel
@@ -411,13 +440,6 @@ impl JustQueryApp {
         }
         if refresh {
             self.snapshot_meta_view();
-            if self
-                .meta_schema_sel
-                .as_ref()
-                .is_none_or(|s| !self.meta_view.schemas.contains(s))
-            {
-                self.meta_schema_sel = self.meta_view.schemas.first().cloned();
-            }
         }
         if let Some((s, n, k)) = open_obj {
             self.open_meta_object(s, n, k);

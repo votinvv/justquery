@@ -415,7 +415,8 @@ pub fn tab_strip(
     let h = ui.max_rect().height();
     let font = egui::FontId::proportional(crate::theme::BODY_SIZE);
     let pad = 10.0; // a touch more side padding — pills read better with air around the label
-                    // fixed-width leading slot for the marker, reserved on every tab so the width never jumps
+
+    // fixed-width leading slot for the marker, reserved on every tab so the width never jumps
     let mark_w = if marks.is_some() { 16.0 } else { 0.0 };
     let pill_radius = CornerRadius::same(RADIUS_CONTROL);
     let mut select = None;

@@ -5,7 +5,7 @@ use crate::brand::{self, logo};
 use crate::theme::p;
 use crate::widgets::style_scrollbar;
 use crate::SPACE_3;
-use crate::{theme, widgets, JustQueryApp, Tab, TabKind};
+use crate::{theme, widgets, JustQueryApp, TabKind};
 use eframe::egui;
 use egui::{Margin, RichText};
 
@@ -13,20 +13,9 @@ impl JustQueryApp {
     /// Open the About tab. At most one exists: if it's already open this just re-selects it;
     /// otherwise a fresh About tab is created.
     pub(crate) fn open_about(&mut self) {
-        if let Some(i) = self
-            .tabs
-            .iter()
-            .position(|t| matches!(t.kind, TabKind::About))
-        {
-            self.active_tab = i;
-            return;
+        if !self.select_tab(|t| matches!(t.kind, TabKind::About)) {
+            self.push_tab("About".to_owned(), TabKind::About);
         }
-        let id = self.next_tab_id;
-        self.next_tab_id += 1;
-        let mut tab = Tab::new(id, "About".to_owned());
-        tab.kind = TabKind::About;
-        self.tabs.push(tab);
-        self.active_tab = self.tabs.len() - 1;
     }
 
     /// Status-bar version label (plain text, same font/size as the rest of the bar; normal text
@@ -61,7 +50,8 @@ impl JustQueryApp {
                             .show(ui, |ui| {
                                 theme::style_modal_widgets(ui);
                                 ui.set_max_width(440.0); // keep the informational column readable
-                                                         // header: logo + app name (the tab's own × closes the page)
+
+                                // header: logo + app name (the tab's own × closes the page)
                                 ui.horizontal(|ui| {
                                     logo(ui, 28.0);
                                     ui.add_space(SPACE_3);

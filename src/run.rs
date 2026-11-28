@@ -40,10 +40,11 @@ pub(crate) enum RunMode {
 }
 
 /// One live lazy stream's UI-side handle: what `LazyBegin` registered — the worker's command
-/// channel (More / All / Rest / Close / Abandon) and its lightning-pause flag — keyed by the
-/// stream id.
+/// channel (More / All / Rest / Close / Abandon), its lightning-pause flag and the backend pid
+/// it is parked on (0 = unknown) — keyed by the stream id.
 pub(crate) struct StreamCtl {
     pub(crate) stream: u32,
+    pub(crate) pid: i32,
     pub(crate) cmd: std::sync::mpsc::Sender<connections::FetchCmd>,
     pub(crate) stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -81,19 +82,7 @@ impl Tab {
         e: Option<std::time::Duration>,
     ) -> Option<std::time::Duration> {
         match (self.refresh_idx, e) {
-            (Some(ri), Some(e)) => {
-                let prev = self
-                    .panel
-                    .iter()
-                    .take(ri)
-                    .filter_map(|s| match s {
-                        ResultTab::Data(rs) => rs.load_elapsed,
-                        _ => None,
-                    })
-                    .next_back()
-                    .unwrap_or_default();
-                Some(prev + e)
-            }
+            (Some(ri), Some(e)) => Some(load_elapsed_before(&self.panel, ri) + e),
             (_, e) => e,
         }
     }
@@ -103,7 +92,7 @@ impl Tab {
     /// escalation (the refired cancels, a pending force-stop) has nothing left to act on — a Stop
     /// from here is a fetch pause. Leaves the per-statement placeholders and `batch_done` alone.
     pub(crate) fn end_execution_phase(&mut self) {
-        self.run_timing = false;
+        self.executing = false;
         self.stop_requested = false;
         self.stop_since = None;
         self.last_cancel_shot = None;
@@ -112,11 +101,10 @@ impl Tab {
 
     /// `running` — work in flight on this tab — derived from its parts after any of them changed:
     /// the initial run executing, a queued run waiting for the connection, or a grid fetching.
-    /// (A multisession batch stays `run_timing` until `BatchDone`, so a parked grid landing early
+    /// (A multisession batch stays `executing` until `BatchDone`, so a parked grid landing early
     /// can't make the tab read idle while later statements still execute.)
     pub(crate) fn recompute_running(&mut self) {
-        self.running =
-            self.run_timing || self.pending_exec.is_some() || panel_fetching(&self.panel);
+        self.running = self.executing || self.pending_exec.is_some() || panel_fetching(&self.panel);
     }
 
     /// Reset the per-run status model: the run-timing flag, the Stop escalation, the per-statement
@@ -162,8 +150,9 @@ impl Tab {
         }
         self.client = None;
         self.pending_exec = None; // a deferred run can't fire once the session is gone — drop it
-                                  // the worker's `Done` (which ends a run) can't arrive once `exec_rx` is dropped — end it
-                                  // here, or a tab killed mid-run keeps a spinner / a phantom timer / a falsely armed grid
+
+        // the worker's `Done` (which ends a run) can't arrive once `exec_rx` is dropped — end it
+        // here, or a tab killed mid-run keeps a spinner / a phantom timer / a falsely armed grid
         self.end_run();
     }
 }
@@ -185,7 +174,7 @@ impl JustQueryApp {
         // not yet produced its sheet — its index sits just past the real sheets (`panel_active >= n`,
         // exactly as `result_body` detects it to show the Running pill). Its timer is the live elapsed
         // of the currently-executing statement, so it must tick even while the user sits on that tab.
-        let on_pending = t.run_timing && t.panel_active >= n;
+        let on_pending = t.executing && t.panel_active >= n;
         let active = t.panel_active.min(n.saturating_sub(1));
         // cumulative load time of the Data sheet BEFORE the active one (0 if none) — or the last
         // completed sheet when on the pending placeholder — subtracting it leaves the active
@@ -195,15 +184,7 @@ impl JustQueryApp {
         let prev = if t.refresh_idx.is_some() {
             Duration::ZERO
         } else {
-            t.panel
-                .iter()
-                .take(if on_pending { n } else { active })
-                .filter_map(|s| match s {
-                    ResultTab::Data(rs) => rs.load_elapsed,
-                    _ => None,
-                })
-                .next_back()
-                .unwrap_or_default()
+            load_elapsed_before(&t.panel, if on_pending { n } else { active })
         };
         let live_exec = t
             .exec_start
@@ -230,7 +211,7 @@ impl JustQueryApp {
                     }
                 }
                 // no Data sheet yet (a slow query still computing) → the current statement's elapsed
-                _ if t.run_timing => live_exec,
+                _ if t.executing => live_exec,
                 _ => return None,
             }
         };
@@ -337,7 +318,7 @@ impl JustQueryApp {
             }
             t.reset_run_status(); // a fresh run resets the Stop escalation + placeholders
             t.running = true;
-            t.run_timing = true; // the initial run is in flight (editor spinner + live timer)
+            t.executing = true; // the initial run is in flight (editor spinner + live timer)
             t.run_stmt_count = stmt_count;
             // entity label per statement now, so a pending tab shows its name immediately (not "Result")
             t.run_labels = statements
@@ -602,6 +583,9 @@ impl JustQueryApp {
             {
                 t.reset_session();
                 abandoned = true;
+                // the run is over for the tab: a message drained in this very pass must not land
+                // on it anymore (a late `LazyBegin` would register a stream nothing polls)
+                incoming.clear();
             }
             let t = &mut self.tabs[i];
             for m in incoming {
@@ -638,6 +622,7 @@ impl JustQueryApp {
                     // statement's own stream in a multisession run ----
                     connections::ExecMsg::LazyBegin {
                         stream,
+                        pid,
                         cols,
                         sql,
                         label,
@@ -653,7 +638,12 @@ impl JustQueryApp {
                         // register the stream's handle (a same-id leftover from a replaced run
                         // goes first — belt and braces, the launch path closes old streams)
                         t.streams.retain(|c| c.stream != stream);
-                        t.streams.push(StreamCtl { stream, cmd, stop });
+                        t.streams.push(StreamCtl {
+                            stream,
+                            pid,
+                            cmd,
+                            stop,
+                        });
                         t.land_result(rs);
                     }
                     connections::ExecMsg::LazyRows { stream, rows } => {
@@ -662,7 +652,7 @@ impl JustQueryApp {
                             rs.rows.extend(rows);
                             if was_empty && !rs.rows.is_empty() {
                                 // first data arrived — size columns to content (header-only was narrow)
-                                rs.gm.widths = grid_widths(&rs.gm.columns, &rs.rows);
+                                rs.grid.widths = grid_widths(&rs.grid.columns, &rs.rows);
                             }
                             // an incremental fetch stops guaranteeing the sort: drop the markers but keep the
                             // already-shown order (the kept `view` permutation), and let the new rows
@@ -672,17 +662,8 @@ impl JustQueryApp {
                     }
                     connections::ExecMsg::LazyMore { stream, budget_hit } => {
                         let elapsed = t.rebase_refresh_elapsed(t.exec_start.map(|s| s.elapsed()));
-                        let mut first_page = false;
-                        if let Some(rs) = lazy_grid_by_stream(&mut t.panel, stream) {
-                            rs.fetching = false;
-                            if rs.load_elapsed.is_none() {
-                                first_page = true;
-                                rs.load_elapsed = elapsed; // first page → this sheet's cumulative load time
-                            }
-                            if let Some(fd) = rs.fetch_started.take().map(|s| s.elapsed()) {
-                                rs.fetch_elapsed += fd; // an incremental fetch of THIS sheet settled → its time
-                            }
-                        }
+                        let first_page = lazy_grid_by_stream(&mut t.panel, stream)
+                            .is_some_and(|rs| rs.settle_fetch(elapsed));
                         // the stream (re)parked: the idle clock starts NOW — a first page or a fetch
                         // that took longer than the idle timeout must not be closed the instant it lands
                         t.last_fetch = Some(std::time::Instant::now());
@@ -727,14 +708,8 @@ impl JustQueryApp {
                                 t.panel[idx] = ResultTab::Data(err_sheet);
                             }
                         } else if let Some(rs) = lazy_grid_by_stream(&mut t.panel, stream) {
-                            rs.fetching = false;
+                            rs.settle_fetch(elapsed);
                             rs.lazy = false; // ended → no longer a lazy target / fetch buttons off
-                            if rs.load_elapsed.is_none() {
-                                rs.load_elapsed = elapsed;
-                            }
-                            if let Some(fd) = rs.fetch_started.take().map(|s| s.elapsed()) {
-                                rs.fetch_elapsed += fd; // an incremental fetch of THIS sheet settled → its time
-                            }
                             if error.is_some() {
                                 // a genuine stream error → keep the partial rows, flag partial (`…`), and
                                 // mark `stale`: more rows are on the server but this dead stream can't pull
@@ -772,8 +747,8 @@ impl JustQueryApp {
             let finished = done.is_some() || multi_settled;
             match done {
                 Some(client) => {
-                    if t.run_timing {
-                        t.run_timing = false; // a buffered run (no lazy park) finishes here
+                    if t.executing {
+                        t.executing = false; // a buffered run (no lazy park) finishes here
                     }
                     // reclaim & keep the session connection (None if it failed) — unless a
                     // force-stop terminated it: the returned client is then a dead socket
@@ -853,9 +828,9 @@ impl JustQueryApp {
         let active_running = self.cur().is_some_and(|t| t.running);
         let bg_proc = self.cur().is_some_and(|t| t.proc.is_some());
         if active_running || bg_proc {
-            let run_timing = self.cur().is_some_and(|t| t.run_timing);
+            let executing = self.cur().is_some_and(|t| t.executing);
             let lazy_fetching = self.cur().is_some_and(|t| panel_lazy_fetching(&t.panel));
-            if active_running && !run_timing && lazy_fetching {
+            if active_running && !executing && lazy_fetching {
                 self.pause_fetch();
             } else if active_running {
                 if self.stop_stalled() {
@@ -892,7 +867,7 @@ impl JustQueryApp {
     pub(crate) fn refresh_active_output(&mut self) {
         if matches!(
             self.cur().and_then(|t| t.cur_panel()),
-            Some(ResultTab::Probe(_))
+            Some(ResultTab::Find(_))
         ) {
             let q = self.find_query.clone();
             self.start_search(q);

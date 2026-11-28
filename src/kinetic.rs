@@ -7,6 +7,14 @@
 
 use eframe::egui;
 
+/// Whether a wheel delta comes from a precision trackpad rather than a mouse wheel: a trackpad
+/// reports fractional deltas on the axis it scrolls, a wheel moves in whole "notches". EITHER
+/// axis being fractional counts, so a purely horizontal swipe is a finger gesture too.
+pub(crate) fn is_trackpad_delta(delta: egui::Vec2) -> bool {
+    let fractional = |v: f32| (v - v.round()).abs() > 0.01;
+    fractional(delta.x) || fractional(delta.y)
+}
+
 /// The momentum engine's state. Lives on `JustQueryApp` as one field; driven from two hooks:
 /// [`Self::filter_input`] in `raw_input_hook` and [`Self::grace_repaint`] in the frame body.
 #[derive(Default)]
@@ -46,13 +54,9 @@ impl KineticScroll {
                     if modifiers.command || modifiers.ctrl {
                         return true; // zoom — leave alone
                     }
-                    // a precision trackpad reports fractional deltas on the axis it scrolls; a
-                    // mouse wheel moves in whole "notches". Treat the event as a finger gesture if
-                    // EITHER axis is fractional, so a purely horizontal swipe (dy ≈ 0, dx
-                    // fractional) rides our momentum too instead of the OS's delayed lump.
-                    let frac = |v: f32| (v - v.round()).abs() > 0.01;
-                    let fractional = frac(delta.x) || frac(delta.y);
-                    if fractional {
+                    // a finger gesture (see `is_trackpad_delta`) rides our momentum instead of the
+                    // OS's delayed lump
+                    if is_trackpad_delta(*delta) {
                         if now - *last_touch > LUMP_GAP
                             && delta.x.abs().max(delta.y.abs()) > LUMP_MIN
                         {

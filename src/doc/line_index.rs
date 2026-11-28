@@ -79,8 +79,9 @@ impl LineIndex {
         }
     }
 
-    /// Build the index by scanning the entire buffer `data` for `\n`.
-    #[allow(dead_code)] // used in tests; production goes through from_starts
+    /// Build the index by scanning the entire buffer `data` for `\n` (production goes through
+    /// [`Self::from_starts`], fed by the loader's single pass).
+    #[cfg(test)]
     pub fn build(data: &[u8]) -> Self {
         let starts = scan_starts(data, 0);
         Self::from_chunks(chunk_starts(&starts, data.len() as u64))

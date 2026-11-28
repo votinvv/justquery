@@ -18,3 +18,22 @@ project: keep this file updated when a new rule is agreed on.
    close it first — the build cannot overwrite a running exe, and the user must
    test the new build, not the old one. Then confirm the new instance is still
    alive (process + window) before reporting the launch.
+7. **Naming.** Follow the Rust API naming guidelines (RFC 430): `snake_case` for functions,
+   variables, fields and modules, `UpperCamelCase` for types and enum variants,
+   `SCREAMING_SNAKE_CASE` for constants. Beyond the casing:
+   - a name says what the thing IS, in the product's own vocabulary (the UI's words:
+     *Connection Manager*, *Find sheet*, *Scan tab*) — not how it came to be (`main_*`, a
+     `*_modal` that is a tab) and not a private nickname;
+   - no cryptic abbreviations for anything that lives longer than a few lines — fields,
+     parameters, functions, types (`anchor_row`, not `ar`; `autocomplete`, not `ac`). Short
+     names are fine for a closure argument or a loop index, and for the few established
+     crate-wide ones: `p()` (the palette), `ic` (the icon aliases), `ui`, `ctx`, `rs` (a
+     `ResultSet`), `t` (a `Tab` in a short borrow);
+   - a boolean reads as a state or a predicate (`executing`, `is_active`, `can_save`), never
+     as a noun or an action;
+   - a quantity carries its unit when the type doesn't (`stream_idle_secs`, `fetch_warn_mb`,
+     `DRAIN_MAX_MS`);
+   - one concept — one word across code, comments and docs: rename everywhere (docs included)
+     rather than leave two names for one thing.
+8. **Formatting and lints.** The tree stays `cargo fmt`-clean and free of `cargo clippy
+   --all-targets` warnings; run both before proposing a commit.

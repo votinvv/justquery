@@ -48,7 +48,7 @@ fn match_count(a: &JustQueryApp) -> usize {
         .panel
         .iter()
         .filter_map(|s| match s {
-            crate::ResultTab::Probe(res) => Some(res.len()),
+            crate::ResultTab::Find(res) => Some(res.len()),
             _ => None,
         })
         .sum()
@@ -415,10 +415,15 @@ fn completion_columns_after_alias_dot() {
     let sql = "select * from public.users u where u.";
     set_sql(&mut app, sql);
     let mut d = app.tabs[0].take_doc().unwrap();
-    app.ac_build(&mut d, (0, sql.chars().count()), tab_id);
+    app.build_completions(&mut d, (0, sql.chars().count()), tab_id);
     app.tabs[0].put_doc(d);
-    assert!(app.ac.open);
-    let cols: Vec<_> = app.ac.items.iter().map(|i| i.insert.clone()).collect();
+    assert!(app.autocomplete.open);
+    let cols: Vec<_> = app
+        .autocomplete
+        .items
+        .iter()
+        .map(|i| i.insert.clone())
+        .collect();
     assert_eq!(cols, vec!["id".to_owned(), "name".to_owned()]);
 }
 
@@ -475,10 +480,14 @@ fn completion_tables_after_system_schema_dot() {
     let sql = "select * from pg_catalog.";
     set_sql(&mut app, sql);
     let mut d = app.tabs[0].take_doc().unwrap();
-    app.ac_build(&mut d, (0, sql.chars().count()), tab_id);
+    app.build_completions(&mut d, (0, sql.chars().count()), tab_id);
     app.tabs[0].put_doc(d);
-    assert!(app.ac.open);
-    assert!(app.ac.items.iter().any(|i| i.insert == "pg_class"));
+    assert!(app.autocomplete.open);
+    assert!(app
+        .autocomplete
+        .items
+        .iter()
+        .any(|i| i.insert == "pg_class"));
 }
 
 #[test]
@@ -490,10 +499,10 @@ fn completion_schemas_on_empty_context() {
         schemas: vec!["public".to_owned(), "analytics".to_owned()],
         objects: vec![],
     };
-    app.ac.request = true; // F6
+    app.autocomplete.request = true; // F6
     render_main(&mut app, 2);
-    assert!(app.ac.open);
-    assert!(app.ac.items.iter().any(|i| i.insert == "public"));
+    assert!(app.autocomplete.open);
+    assert!(app.autocomplete.items.iter().any(|i| i.insert == "public"));
 }
 
 #[test]
@@ -515,7 +524,7 @@ fn smoke_result_grid_maximized() {
     if let Some(t) = app.cur_mut() {
         t.panel = vec![crate::ResultTab::Data(crate::sample::demo_result(120))];
         t.panel_active = 0;
-        t.result_full = true;
+        t.result_maximized = true;
     }
     render_main(&mut app, 2);
 }
@@ -570,10 +579,11 @@ fn smoke_connection_dialogs() {
         created: 0,
         ..Default::default()
     });
-    app.left_panel = Some(LeftPanel::Database); // manager side panel
-                                                // the connect path's dialogs: the "Connecting…" overlay (a live, unanswered probe channel —
-                                                // its sender is held alive here so the poll stays Empty), the disconnect confirm, and the
-                                                // busy prompt waiting on a "kill & connect"
+    app.left_panel = Some(LeftPanel::Connections); // manager side panel
+
+    // the connect path's dialogs: the "Connecting…" overlay (a live, unanswered probe channel —
+    // its sender is held alive here so the poll stays Empty), the disconnect confirm, and the
+    // busy prompt waiting on a "kill & connect"
     let (_tx, rx) = std::sync::mpsc::channel();
     app.connect_rx = Some(rx);
     app.disconnect_confirm = true;
@@ -604,7 +614,7 @@ fn smoke_manager_connect_verbs() {
         port: "5432".into(),
         ..Default::default()
     });
-    app.left_panel = Some(LeftPanel::Database);
+    app.left_panel = Some(LeftPanel::Connections);
     app.connected = true;
     app.active_conn_id = Some(7);
     app.conn_sel = vec![8]; // a non-active connection → ▶ live
@@ -619,7 +629,7 @@ fn smoke_manager_connect_verbs() {
 fn smoke_connection_tab() {
     // a connection tab renders its settings form instead of the SQL editor
     let mut app = JustQueryApp {
-        left_panel: Some(LeftPanel::Database),
+        left_panel: Some(LeftPanel::Connections),
         ..Default::default()
     };
     app.open_conn_tab(Connection {
@@ -743,12 +753,12 @@ fn scan_tab_unsaved_tracking_and_reopen() {
     app.open_scan(); // fresh tab → reload_meta_edits syncs edit_* from the connection (interval 30)
     let scan_idx = app.active_tab;
     assert!(app.is_scan_tab());
-    assert_eq!(app.edit_interval, 30);
+    assert_eq!(app.scan_draft.interval, 30);
     assert!(!app.can_apply_scan()); // nothing staged
     assert!(!app.tab_unsaved(scan_idx));
 
     // stage an edit → Save lights up AND the tab reads unsaved (drives `*` + close-confirm)
-    app.edit_interval = 45;
+    app.scan_draft.interval = 45;
     assert!(app.can_apply_scan());
     assert!(app.tab_unsaved(scan_idx));
 
@@ -756,7 +766,7 @@ fn scan_tab_unsaved_tracking_and_reopen() {
     app.open_active_conn_tab(); // switch away (open the active connection's settings tab)
     app.open_scan();
     assert_eq!(app.active_tab, scan_idx); // same singleton tab, re-selected
-    assert_eq!(app.edit_interval, 45); // staged edit survived the re-open
+    assert_eq!(app.scan_draft.interval, 45); // staged edit survived the re-open
     assert!(app.can_apply_scan());
 
     // a broken connection gates Apply off even with staged edits (body is disabled then)
@@ -895,7 +905,7 @@ fn smoke_scan_tab_renders() {
         store: std::sync::RwLock::new(store),
         generation: std::sync::atomic::AtomicU64::new(1),
     });
-    app.edit_schemas = Some(vec!["public".to_owned()]); // public monitored; app/audit available
+    app.scan_draft.schemas = Some(vec!["public".to_owned()]); // public monitored; app/audit available
     app.meta_sel_avail = vec!["app".to_owned()]; // a highlighted row → the "›" transfer is enabled
     app.collector_log.push_back(LogLine {
         time: "12:00:00".to_owned(),
@@ -925,15 +935,15 @@ fn smoke_scan_tab_renders() {
     }
 }
 
-// The broken branch: a dropped control connection shows the failure reason + the (retained) live
+// The broken branch: a dropped control connection shows the failure reason + the (retained)
 // Session block on the ACTIVE connection's settings tab (red "● disconnected"), and disables the
-// Scan tab's controls entirely (`conn_lost` is set by the control connection's liveness ping;
-// this exercises both UI paths directly).
+// Scan tab's controls entirely. `connection_lost` is what the control connection's liveness ping
+// triggers: it drops the credentials and every session, but keeps the identity and the Session
+// block of the session that was lost.
 #[test]
 fn smoke_conn_tab_active_broken() {
     let mut app = JustQueryApp {
-        connected: false,
-        conn_lost: Some("server closed the connection".to_owned()),
+        connected: true,
         active_label: "admin@shop".to_owned(),
         conn_params: Some(crate::connections::ConnParams {
             host: "localhost".to_owned(),
@@ -942,11 +952,19 @@ fn smoke_conn_tab_active_broken() {
             user: "admin".to_owned(),
             password: String::new(),
         }),
-        main_pid: Some(18_432),
-        main_ssl: Some(true),
-        main_conn_since: Some("14:02:11".to_owned()),
+        session_info: Some(crate::SessionInfo {
+            server: "localhost:5432".to_owned(),
+            database: "shop".to_owned(),
+            user: "admin".to_owned(),
+            pid: Some(18_432),
+            ssl: Some(true),
+            since: "14:02:11".to_owned(),
+        }),
         ..Default::default()
     };
+    app.connection_lost("server closed the connection".to_owned());
+    assert!(!app.connected);
+    assert!(app.conn_params.is_none(), "no new session can open");
     app.connections.push(Connection {
         name: "shop".into(),
         ..Default::default()
@@ -957,8 +975,10 @@ fn smoke_conn_tab_active_broken() {
     render_main(&mut app, 1);
     app.open_scan(); // the Scan tab disables its controls wholesale when broken
     render_main(&mut app, 1);
-    // pid/since are retained from the last live session, ssl cleared to "—"
-    assert_eq!(app.main_pid, Some(18_432));
+    // the Session block still describes the session that was lost
+    let info = app.session_info.as_ref().expect("retained while lost");
+    assert_eq!(info.pid, Some(18_432));
+    assert_eq!(info.server, "localhost:5432");
 }
 
 // The connection chip in the status bar opens the ACTIVE connection's settings tab when clicked,
@@ -1058,11 +1078,11 @@ fn live_metadata_smoke() {
         .expect("columns query")
         .expect("table exists");
     assert_eq!(cols.len(), 3);
-    let id = cols.iter().find(|(n, ..)| n == "id").unwrap();
-    assert_eq!(id.1, "integer");
-    assert!(!id.2, "id should be NOT NULL"); // nullable == false
-    let note = cols.iter().find(|(n, ..)| n == "note").unwrap();
-    assert!(note.2, "note should be nullable");
+    let id = cols.iter().find(|c| c.name == "id").unwrap();
+    assert_eq!(id.ty, "integer");
+    assert!(!id.nullable, "id should be NOT NULL");
+    let note = cols.iter().find(|c| c.name == "note").unwrap();
+    assert!(note.nullable, "note should be nullable");
 
     // deleted-object detection
     let gone = object_columns(&mut c, "public", "jq_no_such_obj_zzz").expect("missing query");
@@ -1132,11 +1152,11 @@ fn live_fingerprint_diff() {
         .find(|(_, n, _)| n == "t")
         .expect("table t after alter");
     assert_eq!(t2.2.len(), 3, "three columns after ADD COLUMN");
-    let name_col = t2.2.iter().find(|(n, ..)| n == "name").expect("name col");
+    let name_col = t2.2.iter().find(|c| c.name == "name").expect("name col");
     assert!(
-        name_col.1.starts_with("character varying"),
+        name_col.ty.starts_with("character varying"),
         "ALTER COLUMN TYPE should be reflected, got {}",
-        name_col.1
+        name_col.ty
     );
 
     // --- no-op: a re-read with nothing changed keeps the same fingerprint (no false positives) ---
@@ -1917,9 +1937,9 @@ fn completion_reads_the_live_store_not_the_tree_snapshot() {
         schemas: vec!["public".to_owned(), "fresh".to_owned()],
         objects: vec![],
     };
-    app.ac.request = true; // F6
+    app.autocomplete.request = true; // F6
     render_main(&mut app, 2);
-    assert!(app.ac.items.iter().any(|i| i.insert == "fresh"));
+    assert!(app.autocomplete.items.iter().any(|i| i.insert == "fresh"));
 }
 
 #[test]
@@ -2047,7 +2067,7 @@ fn live_session_script() {
     match it.next() {
         Some(ExecMsg::Result(rs)) => {
             assert_eq!(
-                rs.gm.columns,
+                rs.grid.columns,
                 ["id", "a;b"],
                 "a quoted `;` didn't split the statement"
             );
@@ -2063,7 +2083,7 @@ fn live_session_script() {
     match it.next() {
         Some(ExecMsg::Result(rs)) => {
             assert_eq!(
-                rs.gm.columns,
+                rs.grid.columns,
                 ["id", "t"],
                 "an empty RETURNING keeps its headers"
             );
@@ -2119,8 +2139,14 @@ fn live_catalog_params() {
     let cols = object_columns(&mut c, &schema, "t1")
         .unwrap()
         .expect("t1 exists");
-    assert_eq!(cols[0], ("a".into(), "integer".into(), false, "7".into()));
-    assert_eq!(cols[1], ("b".into(), "text".into(), true, String::new()));
+    let col = |name: &str, ty: &str, nullable: bool, default: &str| crate::metadata::MetaCol {
+        name: name.to_owned(),
+        ty: ty.to_owned(),
+        nullable,
+        default: default.to_owned(),
+    };
+    assert_eq!(cols[0], col("a", "integer", false, "7"));
+    assert_eq!(cols[1], col("b", "text", true, ""));
     assert_eq!(object_columns(&mut c, &schema, "gone").unwrap(), None);
     let scanned = scan_schema(&mut c, &schema).unwrap();
     assert!(scanned
@@ -2185,6 +2211,7 @@ fn park_fake_stream(
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
     a.tabs[0].streams.push(crate::StreamCtl {
         stream,
+        pid: 0,
         cmd: cmd_tx,
         stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
@@ -2200,6 +2227,7 @@ fn lazy_begin(
     let (cmd, cmd_rx) = std::sync::mpsc::channel();
     let msg = connections::ExecMsg::LazyBegin {
         stream,
+        pid: 0,
         cols: vec!["a".into()],
         sql: "select 1".into(),
         label: "Select_1".into(),
@@ -2221,7 +2249,7 @@ fn multisession_start_phase_keeps_the_tab_busy_while_a_grid_parks() {
         t.exec_rx = Some(rx);
         t.exec_mode = crate::RunMode::Multi;
         t.running = true;
-        t.run_timing = true;
+        t.executing = true;
         t.backend_pid = 4242;
     }
     let (begin, _cmd_rx) = lazy_begin(7);
@@ -2233,7 +2261,7 @@ fn multisession_start_phase_keeps_the_tab_busy_while_a_grid_parks() {
     .unwrap();
     a.poll_exec(&test_ctx());
     let t = &a.tabs[0];
-    assert!(t.running && t.run_timing, "later statements still execute");
+    assert!(t.running && t.executing, "later statements still execute");
     assert!(
         t.exec_cancel.is_none() && t.backend_pid == 0,
         "parked servant: no Stop target"
@@ -2244,7 +2272,7 @@ fn multisession_start_phase_keeps_the_tab_busy_while_a_grid_parks() {
     a.poll_exec(&test_ctx());
     let t = &a.tabs[0];
     assert!(
-        !t.running && !t.run_timing,
+        !t.running && !t.executing,
         "the start phase is over; the parked grid is idle"
     );
     assert!(
@@ -2264,7 +2292,7 @@ fn stop_escalation_ends_with_the_execution_phase() {
         t.exec_rx = Some(rx);
         t.exec_mode = crate::RunMode::Multi;
         t.running = true;
-        t.run_timing = true;
+        t.executing = true;
         t.stop_requested = true;
         t.stop_since = Some(std::time::Instant::now());
         t.force_stop_at = Some(std::time::Instant::now());
@@ -2669,4 +2697,210 @@ fn a_connect_attempt_times_out_instead_of_pinning_the_overlay() {
         app.pending_label.is_empty(),
         "the staged identity is dropped"
     );
+}
+
+// ---------------------------------------------------------------- the grid selection's owner
+
+// The grid selection is app-level state (one grid on screen at a time) but belongs to the tab it
+// was made on: switching tabs must drop it, or the same row numbers light up in the other tab's
+// grid and Ctrl+C copies rows nobody selected there.
+#[test]
+fn grid_selection_stays_with_its_tab() {
+    let mut app = JustQueryApp::default();
+    for _ in 0..2 {
+        app.new_tab();
+        let rows = (0..5).map(|i| Row::from_texts([i.to_string()])).collect();
+        let grid = ResultSet::new(vec!["n".to_owned()], rows);
+        app.tabs[app.active_tab].panel.push(ResultTab::Data(grid));
+    }
+    app.active_tab = 0;
+    render_main(&mut app, 1);
+    app.update_row_sel(2, false, false); // a "#"-gutter click on row 3 of tab 0's grid
+    render_main(&mut app, 2);
+    assert!(
+        app.grid_rows.contains(&2),
+        "the selection survives frames on its own tab"
+    );
+    app.active_tab = 1;
+    render_main(&mut app, 1);
+    assert!(
+        app.grid_rows.is_empty() && app.grid_sel.is_none(),
+        "the selection must not follow the user to another tab"
+    );
+}
+
+// ---------------------------------------------------------------- live: nothing outlives its tab / the app
+
+/// A live app: connected (its control connection on its own thread, a direct session — never
+/// through the pooler), no tabs yet. Returns the app and the control connection's backend pid.
+fn live_app() -> (JustQueryApp, i32) {
+    let params = live_params();
+    let mut control = crate::connections::connect_session(&params).expect("control connection");
+    let control_pid: i32 = control
+        .query_one("SELECT pg_backend_pid()", &[])
+        .unwrap()
+        .get(0);
+    let app = JustQueryApp {
+        connected: true,
+        conn_params: Some(params),
+        control: Some(crate::control::start(control, test_ctx())),
+        ..Default::default()
+    };
+    (app, control_pid)
+}
+
+/// Open a tab on `sql` and launch it in session mode; returns the tab's index.
+fn live_launch(app: &mut JustQueryApp, sql: &str) -> usize {
+    app.new_tab();
+    set_sql(app, sql);
+    app.execute(RunMode::Session);
+    app.active_tab
+}
+
+/// Drive the app's worker message loop until `done` holds (the test fails after 20 s).
+fn pump_until(app: &mut JustQueryApp, what: &str, done: impl Fn(&JustQueryApp) -> bool) {
+    let ctx = test_ctx();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !done(app) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        app.poll_exec(&ctx);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Wait (at most `secs`) for backend `pid` to leave `pg_stat_activity`; whether it did.
+fn backend_gone_within(side: &mut postgres::Client, pid: i32, secs: u64) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        if backend_state(side, pid).is_none() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+// Closing a tab mid-statement must end that statement on the server — even when the gentle
+// CancelRequest never lands (simulated here by taking the token away, so NO cancel is sent at
+// all): the backend is terminated over the control connection. Run with:
+//   JQ_TEST_PORT=54329 cargo test --release live_closing_a_tab -- --ignored --nocapture
+#[test]
+#[ignore]
+fn live_closing_a_tab_ends_its_running_statement() {
+    let (mut app, _) = live_app();
+    let tab = live_launch(&mut app, "SELECT pg_sleep(600)");
+    pump_until(&mut app, "the worker's backend pid", |a| {
+        a.tabs[tab].backend_pid != 0
+    });
+    let pid = app.tabs[tab].backend_pid;
+    let mut side = live_control();
+    // let the statement actually start before pulling the tab out from under it
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while backend_state(&mut side, pid).map(|(state, _)| state) != Some("active".to_owned()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pg_sleep never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    app.tabs[tab].exec_cancel = None; // the cancel is "lost": only the terminate can end it
+    app.close_tab(tab);
+    assert!(
+        backend_gone_within(&mut side, pid, 5),
+        "the statement of a closed tab kept running on the server: {:?}",
+        backend_state(&mut side, pid)
+    );
+}
+
+// Exiting the app must leave NOTHING of ours on the server: a statement still executing, a
+// parked result stream, an idle tab session and the control connection itself all end before
+// `on_exit` returns control to `main` (a backend only notices a vanished client when it next
+// talks to it — a long statement would otherwise run on, and commit). Run with:
+//   JQ_TEST_PORT=54329 cargo test --release live_exit -- --ignored --nocapture
+#[test]
+#[ignore]
+fn live_exit_leaves_no_session_behind() {
+    let (mut app, control_pid) = live_app();
+    // tab 0: an idle session (a finished two-statement run hands the connection back)
+    let idle = live_launch(&mut app, "SELECT 1; SELECT 2");
+    pump_until(&mut app, "the idle tab's session", |a| {
+        a.tabs[idle].client.is_some()
+    });
+    let idle_pid = app.tabs[idle].backend_pid;
+    // tab 1: a parked stream — the backend blocks in ClientWrite on a huge result
+    let parked = live_launch(
+        &mut app,
+        "SELECT g, repeat('x', 200) AS pad FROM generate_series(1, 5000000) g",
+    );
+    pump_until(&mut app, "the parked stream", |a| {
+        !a.tabs[parked].streams.is_empty() && !a.tabs[parked].running
+    });
+    let parked_pid = app.tabs[parked].streams[0].pid;
+    // tab 2: a statement still executing
+    let busy = live_launch(&mut app, "SELECT pg_sleep(600)");
+    pump_until(&mut app, "the executing tab's backend pid", |a| {
+        a.tabs[busy].backend_pid != 0
+    });
+    let busy_pid = app.tabs[busy].backend_pid;
+    assert!(idle_pid > 0 && parked_pid > 0 && busy_pid > 0);
+
+    let started = std::time::Instant::now();
+    eframe::App::on_exit(&mut app);
+    let took = started.elapsed();
+    assert!(
+        took < std::time::Duration::from_secs(5),
+        "the exit must stay prompt, took {took:?}"
+    );
+    // `on_exit` has returned: from here the process would be gone, so nothing may still be
+    // "about to" close — every backend is checked without driving the app any further
+    let mut side = live_control();
+    for (what, pid) in [
+        ("the executing statement", busy_pid),
+        ("the parked stream", parked_pid),
+        ("the idle tab session", idle_pid),
+        ("the control connection", control_pid),
+    ] {
+        assert!(
+            backend_gone_within(&mut side, pid, 3),
+            "{what} outlived the app: {:?}",
+            backend_state(&mut side, pid)
+        );
+    }
+    println!("live_exit: every session gone, on_exit took {took:?}");
+}
+
+// A `terminate` queued right before the control connection shuts down is still delivered (the
+// thread runs every queued command first), and the shutdown closes the control session itself.
+//   JQ_TEST_PORT=54329 cargo test --release live_control_shutdown -- --ignored --nocapture
+#[test]
+#[ignore]
+fn live_control_shutdown_delivers_queued_terminates() {
+    use crate::connections::connect_session;
+    let p = live_params();
+    let pid_of = |c: &mut postgres::Client| -> i32 {
+        c.query_one("SELECT pg_backend_pid()", &[]).unwrap().get(0)
+    };
+    let mut control = connect_session(&p).expect("connect");
+    let control_pid = pid_of(&mut control);
+    let handle = crate::control::start(control, egui::Context::default());
+    let mut victims: Vec<postgres::Client> = (0..3)
+        .map(|_| connect_session(&p).expect("connect"))
+        .collect();
+    let victim_pids: Vec<i32> = victims.iter_mut().map(pid_of).collect();
+    for pid in &victim_pids {
+        handle.terminate(*pid);
+    }
+    handle.shutdown(std::time::Duration::from_secs(5));
+    let mut side = live_control();
+    for pid in victim_pids.into_iter().chain([control_pid]) {
+        assert!(
+            backend_gone_within(&mut side, pid, 2),
+            "backend {pid} survived the shutdown"
+        );
+    }
 }

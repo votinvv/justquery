@@ -86,22 +86,11 @@ impl JustQueryApp {
     /// Open (or focus) the tab of `section` — a singleton per section. A fresh tab's draft starts
     /// as a copy of the live values.
     pub(crate) fn open_settings_tab(&mut self, section: Section) {
-        if let Some(i) = self
-            .tabs
-            .iter()
-            .position(|t| matches!(t.kind, TabKind::Settings(s) if s == section))
-        {
-            self.active_tab = i;
-            self.focus_editor = true;
-            return;
+        if !self.select_tab(|t| matches!(t.kind, TabKind::Settings(s) if s == section)) {
+            let draft = self.settings.clone();
+            let tab = self.push_tab(section.title().to_owned(), TabKind::Settings(section));
+            tab.settings_draft = Some(draft);
         }
-        let id = self.next_tab_id;
-        self.next_tab_id += 1;
-        let mut tab = Tab::new(id, section.title().to_owned());
-        tab.kind = TabKind::Settings(section);
-        tab.settings_draft = Some(self.settings.clone());
-        self.tabs.push(tab);
-        self.active_tab = self.tabs.len() - 1;
         self.focus_editor = true;
     }
 
@@ -290,7 +279,7 @@ fn setting_row(ui: &mut egui::Ui, label: &str, hint: &str, add: impl FnOnce(&mut
 
 /// A numeric setting field (the Scan page's `num_field`, keyed under the settings namespace).
 fn num(ui: &mut egui::Ui, key: &str, value: u32, min: u32, max: u32) -> u32 {
-    crate::meta_manager_modal::num_field(
+    crate::scan_tab::num_field(
         ui,
         &format!("settings/{key}"),
         Vec2::new(96.0, theme::FIELD_H),

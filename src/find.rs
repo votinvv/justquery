@@ -1,4 +1,4 @@
-//! Search entry: the top "find" bar. Ctrl+F (or the menu) opens it; Enter (or the magnifier)
+//! Search entry: the floating find bar. Ctrl+F opens it; Enter (or the magnifier)
 //! launches a BACKGROUND search over the document snapshot — matches stream into the results grid
 //! (see [`crate::proc`] / `start_search`). The editor stays live while the search runs; other
 //! processes are blocked (one process per tab).

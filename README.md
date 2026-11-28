@@ -115,8 +115,7 @@ one JSON object per section).
   connects** to Postgres over TLS and reports the server version + SSL state (or the error) in a
   modal. All connections live in one store, `%APPDATA%\JustQuery\connections.json`, written
   atomically (a crash mid-save keeps the previous file) with the passwords DPAPI-encrypted — bound to
-  your Windows user. Save As on a connection page exports it (without the password) as a `.conn`
-  file.
+  your Windows user.
 - A live **connection**: Execute on a connection page connects with the form's current values on a
   background thread behind a blocking "Connecting…" overlay; the status-bar identity chip turns
   green on success. A failed attempt changes nothing — any previous connection stays live and
@@ -124,6 +123,10 @@ one JSON object per section).
   (a lost server turns the chip red and the connection page shows why) and is the always-free kill
   switch for a query that ignores cancellation. Connect / Disconnect first guard against tabs with a
   running query or an open result stream (offering to go back or kill the work).
+- **Nothing outlives its tab or the app on the server.** Closing a tab, disconnecting, switching
+  connections or exiting ends the sessions involved — and a statement still executing is
+  *terminated* over the control connection rather than left to finish (and commit) on its own: a
+  PostgreSQL backend only notices a vanished client when it next talks to it.
 - **Query execution** (F8 / ▶): runs the selection if there is one, otherwise the whole tab, on a
   background worker thread. **Each tab opens its own session connection** — lazily on its first run
   and kept open afterwards (so SET / temp tables / prepared statements persist between queries) —
@@ -215,7 +218,7 @@ src/
   metadata.rs    Metadata Manager: shared in-memory object model (SharedStore) + tree/tab UI
   meta_collector.rs  Background scanner thread: incremental fingerprint-diff scan into SharedStore
   meta_details.rs    On-demand attribute fetcher (a metadata tab's columns) on its own connection
-  meta_manager_modal.rs  Status-bar scan chip + the Scan tab (settings + activity log)
+  scan_tab.rs    The Scan tab (scanner settings + activity log) + the status-bar scan chip's state
   proc.rs        Per-tab background processes (Search) + gating
   about.rs       The About tab + the status-bar version chip
   tests.rs       Regression tests: logic + headless render smoke tests
@@ -231,8 +234,9 @@ module that defines it *and its descendants*). Fonts and the icon are embedded v
 
 ## Building & testing
 
-Requires the **MSVC** Rust toolchain (`stable-x86_64-pc-windows-msvc`, Rust 1.88+ — the crate is
-edition 2024) and the Visual Studio 2022 Build Tools (VCTools workload) for the linker.
+Requires the **MSVC** Rust toolchain (`stable-x86_64-pc-windows-msvc`, Rust 1.95+ — the crate is
+edition 2024 and egui 0.37 needs that compiler) and the Visual Studio 2022 Build Tools (VCTools
+workload) for the linker.
 
 ```powershell
 cargo build --release   # result: target\release\justquery.exe
@@ -248,7 +252,9 @@ $env:JQ_TEST_PORT = 55432; cargo test --release -- --ignored --skip live_make_bi
 docker stop jq-test-pg
 ```
 
-(`live_make_bigtest` only builds a 10M-row table for manual testing.)
+(`live_make_bigtest` only builds a 10M-row table for manual testing.) The stream-closing tests also
+run through a PgBouncer in session mode when `JQ_TEST_PGB_PORT` points at one; without it that
+scenario is skipped.
 
 Run with `cargo run --release`, or launch the built `justquery.exe` directly.
 

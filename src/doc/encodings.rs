@@ -14,7 +14,6 @@ const CHUNK: usize = 4 * 1024 * 1024;
 
 /// Outcome of detecting the source file's encoding.
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // has_bom — informational field
 pub struct DetectResult {
     /// Encoding to read with (None == UTF-8).
     pub encoding: Option<&'static encoding_rs::Encoding>,

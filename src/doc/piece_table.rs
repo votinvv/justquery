@@ -11,22 +11,23 @@
 
 use std::sync::Arc;
 
-/// Immutable origin buffer: empty, in-memory, or a file mmap.
-#[allow(dead_code)] // Mem is used by tests; File in Mmap is kept for locking (never read)
+/// Immutable origin buffer: empty, a file mmap, or (tests only) in-memory bytes.
 pub enum OriginBuf {
     Empty,
+    #[cfg(test)]
     Mem(Vec<u8>),
     /// mapping + live File handle. The handle is opened with `share_mode(FILE_SHARE_READ)` and held
     /// for the entire lifetime of the buffer — this is what locks the file against being written or
     /// deleted by other processes (and also removes the risk of "mmap over a file changing
     /// externally"). The handle itself is never read after the mapping.
-    Mmap(memmap2::Mmap, std::fs::File),
+    Mmap(memmap2::Mmap, #[allow(dead_code)] std::fs::File),
 }
 
 impl OriginBuf {
     pub fn as_slice(&self) -> &[u8] {
         match self {
             OriginBuf::Empty => &[],
+            #[cfg(test)]
             OriginBuf::Mem(v) => v,
             OriginBuf::Mmap(m, _) => m,
         }
@@ -49,6 +50,11 @@ struct Piece {
     start: usize,
     len: usize,
 }
+
+/// The add buffer is compacted once it holds this much AND at least half of it is dead (see
+/// [`PieceTable::compact_add`]) — far above anything typed by hand, so ordinary editing never
+/// pays for the scan.
+const ADD_COMPACT_MIN: usize = 16 * 1024 * 1024;
 
 /// A byte buffer with cheap insertions/deletions at an arbitrary position.
 pub struct PieceTable {
@@ -116,7 +122,7 @@ impl PieceTable {
         (i, offset - self.cum[i])
     }
 
-    #[allow(dead_code)] // used by tests and full_text
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.total
     }
@@ -148,14 +154,28 @@ impl PieceTable {
         if data.is_empty() {
             return;
         }
+        let (i, off) = self.find(offset);
         let add_start = self.add.len();
         self.add.extend_from_slice(data);
+        self.total += data.len();
+        self.cum_dirty = true;
+        // Sequential typing: the insert lands right after the piece that ends at the tail of the
+        // add buffer, so that piece simply grows. Without this every keystroke added a piece, and
+        // a long editing session paid O(pieces) per edit (insert shift + prefix-sum rebuild).
+        if off == 0
+            && i > 0
+            && let Some(prev) = self.pieces.get_mut(i - 1)
+            && prev.src == Src::Add
+            && prev.start + prev.len == add_start
+        {
+            prev.len += data.len();
+            return;
+        }
         let new_piece = Piece {
             src: Src::Add,
             start: add_start,
             len: data.len(),
         };
-        let (i, off) = self.find(offset);
         if off == 0 {
             self.pieces.insert(i, new_piece);
         } else {
@@ -172,8 +192,6 @@ impl PieceTable {
             };
             self.pieces.splice(i..=i, [left, new_piece, right]);
         }
-        self.total += data.len();
-        self.cum_dirty = true;
     }
 
     /// Delete `length` bytes from `offset`. Return the deleted bytes (for undo).
@@ -211,7 +229,37 @@ impl PieceTable {
         self.pieces.splice(i..end_slice, new_pieces);
         self.total -= length;
         self.cum_dirty = true;
+        self.compact_add(ADD_COMPACT_MIN);
         deleted
+    }
+
+    /// Reclaim add-buffer bytes no piece refers to anymore. The buffer is append-only — every
+    /// insert grows it (typing, a paste, and each undo / redo re-inserting its text), while a
+    /// delete only drops the *pieces* — so a session of big paste / undo / redo cycles kept
+    /// every copy ever inserted alive. Runs after a delete, once the buffer holds `min_bytes`
+    /// and at least half of it is dead; the live runs are packed in document order. Snapshots
+    /// own their copy of the buffer and are not affected.
+    fn compact_add(&mut self, min_bytes: usize) {
+        if self.add.len() < min_bytes {
+            return;
+        }
+        let is_add = |p: &&mut Piece| p.src == Src::Add;
+        let live: usize = self
+            .pieces
+            .iter()
+            .filter(|p| p.src == Src::Add)
+            .map(|p| p.len)
+            .sum();
+        if live > self.add.len() / 2 {
+            return;
+        }
+        let mut packed = Vec::with_capacity(live);
+        for piece in self.pieces.iter_mut().filter(is_add) {
+            let start = packed.len();
+            packed.extend_from_slice(&self.add[piece.start..piece.start + piece.len]);
+            piece.start = start;
+        }
+        self.add = packed;
     }
 
     /// Stream the entire contents into `w`.
@@ -223,7 +271,7 @@ impl PieceTable {
     }
 
     /// Current number of pieces (fragmentation diagnostic).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn piece_count(&self) -> usize {
         self.pieces.len()
     }
@@ -319,6 +367,60 @@ mod tests {
         assert_eq!(p.len(), 0);
         p.insert(0, b"hi");
         assert_eq!(text(&mut p), "hi");
+    }
+
+    #[test]
+    fn sequential_typing_grows_one_piece() {
+        // typing char by char at the caret must not fragment the table: the run stays ONE piece
+        let mut p = pt(b"ab");
+        for (i, ch) in b"hello".iter().enumerate() {
+            p.insert(1 + i, &[*ch]);
+        }
+        assert_eq!(text(&mut p), "ahellob");
+        assert_eq!(
+            p.piece_count(),
+            3,
+            "origin head + one typed run + origin tail"
+        );
+        // an insert elsewhere starts a new piece, and typing continues to coalesce after it
+        p.insert(0, b"X");
+        p.insert(1, b"Y");
+        assert_eq!(text(&mut p), "XYahellob");
+        assert_eq!(p.piece_count(), 4);
+        // an insert INTO the middle of a typed run still splits it (no false coalescing)
+        p.insert(1, b"-");
+        assert_eq!(text(&mut p), "X-Yahellob");
+        // deleting from a coalesced run and reading back stays consistent
+        assert_eq!(p.delete(4, 3), b"hel");
+        assert_eq!(text(&mut p), "X-Yalob");
+    }
+
+    #[test]
+    fn dead_add_bytes_are_reclaimed() {
+        // paste / delete cycles (what undo + redo of a big paste amounts to) must not keep
+        // every pasted copy alive in the append-only add buffer
+        let mut p = pt(b"[]");
+        let block = vec![b'x'; 1000];
+        for _ in 0..10 {
+            p.insert(1, &block);
+            assert_eq!(p.delete(1, 1000), block);
+        }
+        assert_eq!(p.add.len(), 10_000, "nothing reclaimed below the threshold");
+        p.insert(1, b"keep");
+        p.insert(5, b"-me");
+        let snap = p.snapshot(); // owns its own copy of the buffer
+        p.insert(0, b"gone");
+        p.delete(0, 4);
+        p.compact_add(1); // (the delete above ran it with the real, far higher threshold)
+        assert_eq!(p.add.len(), 7, "only the live run is left");
+        assert_eq!(text(&mut p), "[keep-me]");
+        // the table keeps working on the packed buffer: typing still extends the tail run
+        p.insert(8, b"!");
+        assert_eq!(text(&mut p), "[keep-me!]");
+        assert_eq!(p.piece_count(), 3);
+        let mut seen = Vec::new();
+        snap.for_each_chunk(|c| seen.extend_from_slice(c));
+        assert_eq!(seen, b"[keep-me]");
     }
 
     #[test]

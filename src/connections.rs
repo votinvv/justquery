@@ -87,7 +87,9 @@ fn legacy_dir() -> Option<PathBuf> {
     Some(crate::appdata_dir()?.join("connections"))
 }
 
-/// Turn a connection name into a safe file stem (the suggested name for an Export `.conn` file).
+/// Turn a connection name into a safe Windows file stem. Connections used to be stored one file
+/// per name; today this only normalizes names for [`name_key`], so the auto-naming keeps
+/// treating names that differ in nothing but such characters as the same.
 pub(crate) fn safe_name(name: &str) -> String {
     let s: String = name
         .chars()
@@ -163,9 +165,8 @@ fn decrypt_pass(v: &str) -> String {
     }
 }
 
-/// Parse one `.conn` file body into a `Connection` (the name comes from the file stem, not the
-/// body). Used by the legacy-store [`migrate_legacy`] (kept in
-/// step with Export, which still writes this format). `created` is taken from the body if
+/// Parse one legacy `.conn` file body into a `Connection` (the name comes from the file stem,
+/// not the body) — the format [`migrate_legacy`] reads. `created` is taken from the body if
 /// present (0 otherwise — the caller backfills).
 pub(crate) fn parse_conn(text: &str, name: String) -> Connection {
     let mut c = Connection {
@@ -406,9 +407,9 @@ pub(crate) fn connect_client(
 }
 
 /// Open a control connection and, in ONE round-trip, capture its backend pid + ssl flag (the same
-/// `pg_stat_ssl` probe the Test-Connection dialog runs). The Session tab shows these live
-/// attributes. Used by the Connect background thread (which used to inline this probe verbatim).
-/// Returns `(client, Some(pid), Some(ssl))` on success.
+/// `pg_stat_ssl` probe the Test-Connection dialog runs) — the live attributes of the Session
+/// block. Returns `(client, pid, ssl)`; a failed probe leaves both `None` (shown as "—", never
+/// as a made-up "pid 0 / ssl off") while the connection itself still stands.
 pub(crate) fn connect_client_probed(
     host: &str,
     port: u16,
@@ -416,17 +417,27 @@ pub(crate) fn connect_client_probed(
     user: &str,
     password: &str,
 ) -> Result<(postgres::Client, Option<i32>, Option<bool>), String> {
-    connect_client(host, port, db, user, password).map(|mut client| {
-        let row: Result<(i32, bool), _> = client
-            .query_one(
-                "SELECT pg_backend_pid(), \
-                 (SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid())",
-                &[],
-            )
-            .map(|r| (r.get(0), r.get::<_, Option<bool>>(1).unwrap_or(false)));
-        let (pid, ssl) = row.unwrap_or((0, false));
-        (client, Some(pid), Some(ssl))
-    })
+    let mut client = connect_client(host, port, db, user, password)?;
+    let probe = client
+        .query_one(
+            "SELECT pg_backend_pid(), \
+             (SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid())",
+            &[],
+        )
+        .ok();
+    let pid = probe.as_ref().map(|row| row.get::<_, i32>(0));
+    // no pg_stat_ssl row (the view hides other roles' sessions on some setups) reads as "off"
+    let ssl = probe.map(|row| row.get::<_, Option<bool>>(1).unwrap_or(false));
+    Ok((client, pid, ssl))
+}
+
+/// The session's backend pid — the `pg_terminate_backend` target of the close ladder and of the
+/// UI's force-stop. 0 when the probe fails: the terminate step is then skipped.
+fn backend_pid(client: &mut postgres::Client) -> i32 {
+    client
+        .query_one("SELECT pg_backend_pid()", &[])
+        .map(|row| row.get(0))
+        .unwrap_or(0)
 }
 
 /// Resolved credentials of the active connection, captured at Connect time so each editor tab can
@@ -469,16 +480,16 @@ pub(crate) fn make_tls() -> Result<MakeTlsConnector, String> {
     Ok(MakeTlsConnector::new(tls))
 }
 
-/// Fire a PostgreSQL `CancelRequest` for `token` on a throwaway thread so the UI thread never
-/// blocks on the network. A fresh TLS connector is built per call (matches `make_tls`). Result is
-/// discarded: the in-flight statement is aborted server-side; the worker still returns its moved
-/// client, so the connection is preserved.
+/// Fire a PostgreSQL `CancelRequest` for `token` on a throwaway thread so the caller (usually
+/// the UI thread) never blocks — neither on the network nor on building the TLS connector, which
+/// is done on that thread too. The result is discarded: the in-flight statement is aborted
+/// server-side; the worker still returns its moved client, so the connection is preserved.
 pub(crate) fn spawn_cancel(token: postgres::CancelToken) {
-    if let Ok(tls) = make_tls() {
-        std::thread::spawn(move || {
+    std::thread::spawn(move || {
+        if let Ok(tls) = make_tls() {
             let _ = token.cancel_query(tls);
-        });
-    }
+        }
+    });
 }
 
 /// Parse a port string: blank → the Postgres default 5432, otherwise a u16 (or an error).
@@ -492,7 +503,9 @@ pub(crate) fn parse_port(port: &str) -> Result<u16, String> {
     }
 }
 
-pub(crate) fn try_connect(
+/// Test Connection: really connect, then report the server version and whether the session is
+/// over TLS (the text of the Test modal). The client closes when this returns.
+pub(crate) fn test_connection(
     host: &str,
     port: u16,
     db: &str,
@@ -700,9 +713,11 @@ pub(crate) enum ExecMsg {
     /// Open a lazy result grid: columns are known (from `prepare`), no rows yet. The grid appears
     /// at once; rows arrive via `LazyRows` as the user scrolls/fetches. Carries everything the UI
     /// needs to drive THIS stream afterwards: its id (tagging the lazy messages below), the fetch
-    /// command channel (worker-created) and the lightning-pause flag.
+    /// command channel (worker-created), the lightning-pause flag and the backend pid the
+    /// stream is parked on (0 = unknown) — the exit path ends that backend itself.
     LazyBegin {
         stream: u32,
+        pid: i32,
         cols: Vec<String>,
         sql: String,
         label: String,
@@ -828,31 +843,41 @@ fn parse_copy_line(line: &str, ncols: usize) -> crate::Row {
 }
 
 /// Skip leading whitespace and `--` / `/* */` comments so a statement that opens with a comment
-/// (common in saved scripts) is still classified by its real first keyword. Comment delimiters and
-/// whitespace are ASCII, so the returned slice always starts on a char boundary.
+/// (common in saved scripts) is still classified by its real first keyword. Block comments NEST,
+/// as in PostgreSQL and in the shared lexer ([`crate::sqlentity::skip_opaque`]) — a non-nesting
+/// scan used to stop inside `/* a /* b */ c */ SELECT …`, misread the statement as "not a
+/// SELECT" and send it down the buffered path (the whole result loaded at once). Comment
+/// delimiters and whitespace are ASCII, so the returned slice always starts on a char boundary.
 fn strip_leading_noise(s: &str) -> &str {
     let b = s.as_bytes();
+    let at = |i: usize, pair: &[u8; 2]| b.get(i..i + 2) == Some(pair.as_slice());
     let mut i = 0;
     loop {
         while i < b.len() && b[i].is_ascii_whitespace() {
             i += 1;
         }
-        if i + 1 < b.len() && b[i] == b'-' && b[i + 1] == b'-' {
+        if at(i, b"--") {
             i += 2;
             while i < b.len() && b[i] != b'\n' {
                 i += 1;
             }
-            continue;
-        }
-        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+        } else if at(i, b"/*") {
+            let mut depth = 1;
             i += 2;
-            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                i += 1;
+            while i < b.len() && depth > 0 {
+                if at(i, b"/*") {
+                    depth += 1;
+                    i += 2;
+                } else if at(i, b"*/") {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
             }
-            i = (i + 2).min(b.len());
-            continue;
+        } else {
+            break;
         }
-        break;
     }
     &s[i.min(s.len())..]
 }
@@ -1001,11 +1026,6 @@ fn buffer_rows<R: BufRead>(
     (rows, end)
 }
 
-/// The shared `COPY (<stmt>) TO STDOUT` setup for the lazy and head streamers: `prepare` for the
-/// column names (a Parse/Describe round-trip — no rows fetched), bail if the statement isn't
-/// actually row-returning, then open the COPY reader wrapped in a `BufReader`. Returns `None` (→ the
-/// caller runs the buffered fallback) on a prepare / empty-columns / copy_out failure. The body is
-/// newline-wrapped so a trailing `-- comment` on the last line can't comment out `) TO STDOUT`.
 /// The short DB message from a postgres error (e.g. `canceling statement due to user request`),
 /// falling back to the full error string when there is no structured DB error.
 fn err_text(e: &postgres::Error) -> String {
@@ -1146,40 +1166,31 @@ fn lazy_copy_stream(
     // buffer the first screenful INTO MEMORY before announcing the grid — the tab spins during the
     // read, exactly like the intermediate path, so a slow last statement doesn't fake completion
     let (first_rows, end) = buffer_rows(&mut buf, ncols, first_page.max(1), stop);
-    if tx
+    let announced = tx
         .send(ExecMsg::LazyBegin {
             stream: 0,
+            pid,
             cols,
             sql: st.sql.to_owned(),
             label: st.label.to_owned(),
             cmd: cmd_tx,
             stop: Arc::clone(stop),
         })
-        .is_err()
-    {
+        .is_ok()
+        && (first_rows.is_empty()
+            || tx
+                .send(ExecMsg::LazyRows {
+                    stream: 0,
+                    rows: first_rows,
+                })
+                .is_ok());
+    let session_lost = if announced {
+        serve_lazy(&mut buf, ncols, 0, end, tx, &cmd_rx, stop, &kill)
+    } else {
         // UI gone (tab closed mid-run) — close the stream before returning the client
-        return if end_copy_early(&mut buf, &kill).session_lost() {
-            Handled::Fatal
-        } else {
-            Handled::Yes
-        };
-    }
-    if !first_rows.is_empty()
-        && tx
-            .send(ExecMsg::LazyRows {
-                stream: 0,
-                rows: first_rows,
-            })
-            .is_err()
-    {
-        return if end_copy_early(&mut buf, &kill).session_lost() {
-            Handled::Fatal
-        } else {
-            Handled::Yes
-        };
-    }
-    let fatal = serve_lazy(&mut buf, ncols, 0, end, tx, &cmd_rx, stop, &kill);
-    if fatal {
+        end_copy_early(&mut buf, &kill).session_lost()
+    };
+    if session_lost {
         Handled::Fatal
     } else {
         Handled::Yes
@@ -1544,12 +1555,7 @@ pub(crate) fn run_statements_worker(
             }
         },
     };
-    // the backend PID — the close ladder's / the UI force-stop's pg_terminate_backend target
-    // (0 when the probe fails: the terminate step is then skipped)
-    let pid: i32 = client
-        .query_one("SELECT pg_backend_pid()", &[])
-        .map(|r| r.get(0))
-        .unwrap_or(0);
+    let pid = backend_pid(&mut client);
     // hand back a cancel token now that we have a live client (enables Stop / idle-timeout cancel)
     if tx
         .send(ExecMsg::Ready {
@@ -1652,10 +1658,7 @@ fn multisession_statement(
         // a failed connect is an ORDINARY error: shown as the statement's status, batch stops
         Err(e) => return fail(format!("Connection failed: {e}")),
     };
-    let pid: i32 = client
-        .query_one("SELECT pg_backend_pid()", &[])
-        .map(|r| r.get(0))
-        .unwrap_or(0);
+    let pid = backend_pid(&mut client);
     // Stop targets whatever statement is executing NOW: every fresh session re-arms the token
     if tx
         .send(ExecMsg::Ready {
@@ -1726,6 +1729,7 @@ fn multisession_statement(
             if tx
                 .send(ExecMsg::LazyBegin {
                     stream: sid,
+                    pid,
                     cols,
                     sql: stmt.clone(),
                     label: label.clone(),
@@ -1945,6 +1949,10 @@ mod tests {
         ));
         // an unterminated block comment leaves no verb → not eligible (buffered fallback)
         assert!(!copy_eligible("/* never closed SELECT 1"));
+        // block comments nest (PostgreSQL): the verb after a nested one is still found, and a
+        // word inside the outer comment is never mistaken for it
+        assert!(copy_eligible("/* a /* b */ update */ SELECT 1"));
+        assert!(!copy_eligible("/* a /* b */ select */ UPDATE t SET a = 1"));
     }
 
     #[test]

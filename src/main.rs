@@ -3,14 +3,15 @@
 //! background threads; each tab executes on its own session connection. The grid shows real
 //! query results.
 //!
-//! `main.rs` holds the application state and all screen-level layout (`JustQueryApp`); the
-//! self-contained pieces live in sibling modules:
-//!   - [`widgets`]  — painted UI helpers + the custom window chrome (decorations = false)
+//! `main.rs` holds the application state (`JustQueryApp`, `Tab`), the frame loop and the editor
+//! host; the self-contained pieces live in sibling modules:
+//!   - [`widgets`] — painted UI helpers; [`winchrome`] — the custom window chrome (the OS
+//!     decorations are off)
 //!   - [`codeeditor`] — the virtualized SQL editor (renders only visible lines; caret, selection,
 //!     undo, kinetic scrolling); [`complete`] — F6 autocomplete + Smart Enter/Tab;
 //!     [`highlight`] — the SQL syntax highlighter (per visible line)
 //!   - [`connections`] — saved connections, the live connect, and per-tab query execution
-//!   - [`metadata`] / [`meta_collector`] / [`meta_details`] / [`meta_manager_modal`] — the
+//!   - [`metadata`] / [`meta_collector`] / [`meta_details`] / [`scan_tab`] — the
 //!     Metadata Manager: shared object store, background scanner, on-demand columns, the scan label
 
 use eframe::egui;
@@ -38,12 +39,12 @@ mod icons;
 mod kinetic;
 mod meta_collector;
 mod meta_details;
-mod meta_manager_modal;
 mod metadata;
 mod proc; // background-process scaffold for a tab (search)
 mod result; // the result-panel data model: rows, grids, sort
 mod result_panel; // the bottom result panel
 mod run; // the query run model, UI side
+mod scan_tab; // the Scan tab: the metadata scanner's settings + activity log
 pub(crate) use run::{PendingRun, RunMode, StreamCtl}; // the run model's types, at the root like `Tab`
 #[cfg(test)]
 mod sample; // demo data for the result-grid tests only (not shipped in the product)
@@ -64,7 +65,8 @@ mod winchrome;
 use connections::Connection;
 use grid::GridSel;
 use result::{
-    disarm_lazy_grids, grid_widths, lazy_grid_by_stream, panel_fetching, panel_lazy_fetching,
+    disarm_lazy_grids, grid_widths, lazy_grid_by_stream, load_elapsed_before, panel_fetching,
+    panel_lazy_fetching,
 };
 pub(crate) use result::{ResultSet, ResultTab, Row};
 // All semantic colours + style metrics live in `theme`; re-export so the whole crate (and the
@@ -73,7 +75,7 @@ pub use theme::*;
 use widgets::*;
 use winchrome::*;
 
-/// Last captured panic message (shown in the status bar instead of crashing).
+/// Last captured panic message (surfaced once in the error modal instead of crashing).
 static LAST_PANIC: Mutex<Option<String>> = Mutex::new(None);
 
 /// Semantic aliases over the JustQuery glyph font (`src/icons.rs`). Call sites keep their
@@ -239,7 +241,7 @@ fn report_startup_failure(detail: &str) {
 // App settings (settings.json next to the connections store)
 // ============================================================
 
-/// `%APPDATA%\JustQuery` — the app's data root (settings, saved connections, update staging).
+/// `%APPDATA%\JustQuery` — the app's data root (settings, saved connections, the startup log).
 pub(crate) fn appdata_dir() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("APPDATA")?).join("JustQuery"))
 }
@@ -369,9 +371,12 @@ fn app_icon() -> egui::IconData {
 
 /// Polling cadence for the background channels in the update loop: while a worker hasn't answered
 /// yet we repaint at this delay (~10 Hz) instead of pinning max FPS. One constant for every poll
-/// site (exec / test / connect / metadata / proc / file-load / update) — "100" used to be
-/// hardcoded in ten places. The workers use `recv_timeout` internally with the same interval.
+/// site (exec / test / connect / proc / file-load).
 pub(crate) const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How long the exit waits for the control connection to end the working backends and close
+/// (see `on_exit`). The work is a few round-trips; the cap only matters for a dead server.
+const EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Ask egui to repaint after [`POLL_INTERVAL`] — the standard "still waiting on a background reply"
 /// tail of a poll loop. Takes `&Context` (not `&Ui`) so it can be called from methods that only have ctx.
@@ -423,7 +428,7 @@ enum PendingConn {
 /// `left_panel == None` means the dock is closed.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum LeftPanel {
-    Database,
+    Connections,
     Metadata,
     Settings,
 }
@@ -460,7 +465,7 @@ enum TabKind {
 }
 
 /// One tab. Most are SQL text editors; the `kind` discriminates the connection-settings form,
-/// the metadata view and the About/Scan pages. The editor state fields (`doc`, `ed`, `lex`,
+/// the metadata view and the About/Scan pages. The editor state fields (`doc`, `editor`, `lex_cache`,
 /// `panel`, …) are kept flat and are simply unused by the non-editor kinds.
 struct Tab {
     id: u64, // stable id → egui remembers caret + scroll per tab
@@ -476,10 +481,7 @@ struct Tab {
     panel_active: usize,          // index of the active sheet in `panel`
     result_height: f32,           // result-panel height lives with the tab, not globally
     result_height_user_set: bool, // the user dragged the panel size → stop auto-sizing it to fit 10 rows
-    result_full: bool,            // result panel maximized — also per-tab, not shared
-    // whole rows that fit in THIS tab's result grid, captured on each render. Drives the lazy
-    // first-page size + incremental-fetch page; per-tab so each tab remembers its own panel capacity (a wider
-    // panel on one tab no longer dictates another's first page). 0 until its grid has rendered once.
+    result_maximized: bool,       // result panel maximized — also per-tab, not shared
     // whole rows that fit in THIS tab's result grid, captured on each render. Drives the preview
     // size of every statement + the incremental-fetch page; per-tab so each tab remembers its own panel
     // capacity. 0 until its grid has rendered once (then DEFAULT_RESULT_ROWS is assumed).
@@ -497,7 +499,7 @@ struct Tab {
     exec_cancel: Option<postgres::CancelToken>, // out-of-band Stop for this tab's query
     exec_start: Option<std::time::Instant>,     // query timer for this tab
     // ---- status model (tab glyphs / live timer) ----
-    run_timing: bool, // the INITIAL run is in flight: gates the editor spinner + live timer. An incremental fetch
+    executing: bool, // the INITIAL run is in flight: gates the editor spinner + live timer. An incremental fetch
     // re-sets `running` but NOT this, so the editor timer doesn't re-tick on fetch.
     stop_requested: bool, // a Stop while executing → render the cancel as a RED "Query cancelled" result
     // (a fetch-phase Stop is a pause instead; this flag is cleared at the execution→fetch transition)
@@ -528,8 +530,8 @@ struct Tab {
     conn_undo: Vec<Connection>, // form snapshots; only the six form fields are ever restored
     conn_redo: Vec<Connection>,
     conn_session: Option<(usize, Connection)>, // field in focus + its value at focus (one undo step per session)
-    ed: codeeditor::EditorState,               // caret / selection / scroll for the SQL editor
-    lex: codeeditor::LexCache,                 // highlight states at line boundaries
+    editor: codeeditor::EditorState,           // caret / selection / scroll for the SQL editor
+    lex_cache: codeeditor::LexCache,           // highlight states at line boundaries
     /// Search-match highlight: line → [(column, length in characters)].
     search_hl: std::collections::HashMap<usize, Vec<(usize, usize)>>,
     /// Editor jump/selection (anchor, caret) on the next frame (0-based).
@@ -557,7 +559,7 @@ impl Tab {
             panel_active: 0,
             result_height: 300.0,
             result_height_user_set: false,
-            result_full: false,
+            result_maximized: false,
             last_visible_rows: 0,
             fetch_page: DEFAULT_RESULT_ROWS,
             running: false,
@@ -565,7 +567,7 @@ impl Tab {
             exec_rx: None,
             exec_cancel: None,
             exec_start: None,
-            run_timing: false,
+            executing: false,
             stop_requested: false,
             backend_pid: 0,
             stop_since: None,
@@ -582,8 +584,8 @@ impl Tab {
             conn_undo: Vec::new(),
             conn_redo: Vec::new(),
             conn_session: None,
-            ed: codeeditor::EditorState::default(),
-            lex: codeeditor::LexCache::default(),
+            editor: codeeditor::EditorState::default(),
+            lex_cache: codeeditor::LexCache::default(),
             search_hl: std::collections::HashMap::new(),
             pending_goto: None,
             proc: None,
@@ -597,11 +599,11 @@ impl Tab {
         self.panel
             .get(self.panel_active.min(self.panel.len().saturating_sub(1)))
     }
-    /// The active result panel sheet as a data grid (None for a Probe sheet or empty panel).
+    /// The active result panel sheet as a data grid (None for a Find sheet or empty panel).
     fn cur_data(&self) -> Option<&ResultSet> {
         match self.cur_panel()? {
             ResultTab::Data(rs) => Some(rs),
-            ResultTab::Probe(_) => None,
+            ResultTab::Find(_) => None,
         }
     }
     /// The panel is shown while a query runs, while a process runs, or whenever it holds a sheet.
@@ -621,7 +623,7 @@ impl Tab {
             TabKind::Scan => ic::SCAN,
             TabKind::Settings(_) => ic::SETTINGS,
         };
-        let spinning = matches!(self.kind, TabKind::Sql) && self.run_timing;
+        let spinning = matches!(self.kind, TabKind::Sql) && self.executing;
         widgets::TabMark {
             spinning,
             glyph,
@@ -650,15 +652,13 @@ impl Tab {
     /// data sheet) replaces that grid in place, keeping its title and scroll; otherwise the sheet
     /// is appended. Shared by `ExecMsg::Result` and `ExecMsg::LazyBegin`.
     fn land_result(&mut self, mut rs: ResultSet) {
-        match self.refresh_idx {
-            Some(ri) if matches!(self.panel.get(ri), Some(ResultTab::Data(_))) => {
-                if let Some(ResultTab::Data(old)) = self.panel.get(ri) {
-                    rs.title = old.title.clone();
-                    rs.scroll = old.scroll;
-                }
-                self.panel[ri] = ResultTab::Data(rs);
-            }
-            _ => self.panel.push(ResultTab::Data(rs)),
+        let refreshed = self.refresh_idx.and_then(|i| self.panel.get_mut(i));
+        if let Some(ResultTab::Data(old)) = refreshed {
+            rs.title = std::mem::take(&mut old.title);
+            rs.scroll = old.scroll;
+            *old = rs;
+        } else {
+            self.panel.push(ResultTab::Data(rs));
         }
     }
     /// Append a result sheet and make it active; returns its index.
@@ -670,18 +670,18 @@ impl Tab {
 
     /// Insert or replace the single Find sheet (a re-run replaces it, never piles up).
     /// Makes it active; returns its index.
-    fn upsert_probe(&mut self, res: proc::Results) -> usize {
+    fn upsert_find_sheet(&mut self, res: proc::Results) -> usize {
         let at = self
             .panel
             .iter()
-            .position(|s| matches!(s, ResultTab::Probe(_)));
+            .position(|s| matches!(s, ResultTab::Find(_)));
         match at {
             Some(i) => {
-                self.panel[i] = ResultTab::Probe(res);
+                self.panel[i] = ResultTab::Find(res);
                 self.panel_active = i;
                 i
             }
-            None => self.push_panel(ResultTab::Probe(res)),
+            None => self.push_panel(ResultTab::Find(res)),
         }
     }
 
@@ -752,14 +752,18 @@ impl Tab {
 
     // ---- SQL editor edit ops (Edit menu) — operate on this tab's document + editor state ----
     fn ed_undo(&mut self) -> bool {
-        let Tab { doc, ed, .. } = self;
+        let Tab {
+            doc, editor: ed, ..
+        } = self;
         match doc {
             TabDoc::Ready(d) => ed.undo_op(d),
             _ => false,
         }
     }
     fn ed_redo(&mut self) -> bool {
-        let Tab { doc, ed, .. } = self;
+        let Tab {
+            doc, editor: ed, ..
+        } = self;
         match doc {
             TabDoc::Ready(d) => ed.redo_op(d),
             _ => false,
@@ -777,6 +781,23 @@ impl Tab {
 
 /// Result of the background control-session connect: `(client, backend_pid, ssl)` or an error string.
 type ConnectResult = Result<(postgres::Client, Option<i32>, Option<bool>), String>;
+
+/// The control connection as the Session block of the active connection's settings tab shows
+/// it: captured once at connect time. It outlives a LOST connection — the page then still says
+/// which session it was, next to the reason — and goes on disconnect; a reconnect replaces it
+/// (a new session has a new pid).
+pub(crate) struct SessionInfo {
+    /// `host:port` the session is connected to.
+    pub(crate) server: String,
+    pub(crate) database: String,
+    pub(crate) user: String,
+    /// Backend pid of the control connection — the always-free kill switch (`None`: the probe failed).
+    pub(crate) pid: Option<i32>,
+    /// Whether the control connection runs over TLS (`None`: the probe failed).
+    pub(crate) ssl: Option<bool>,
+    /// Wall-clock start as "HH:MM:SS" (absolute, via `dialog::now_hms()` — no chrono dependency).
+    pub(crate) since: String,
+}
 
 struct JustQueryApp {
     // saved connections + dialogs
@@ -805,11 +826,8 @@ struct JustQueryApp {
     last_activity_ping: Option<std::time::Instant>, // throttle for the scanner activity ping
     pending_meta_settings: Option<metadata::CollectorSettings>, // captured at Connect, used on success
     active_conn_id: Option<u64>, // connected connection's id (for settings persist)
-    edit_interval: u64,          // modal edit buffers
-    edit_budget: usize,
-    edit_idle: u64,
-    edit_schemas: Option<Vec<String>>,
-    // Scan modal transfer-list selection: the highlighted rows + a Shift-range anchor, per pane
+    scan_draft: metadata::ScanDraft, // the Scan tab's staged settings (pushed on Apply)
+    // the Scan tab's schema picker selection: the highlighted rows + a Shift-range anchor, per pane
     meta_sel_avail: Vec<String>,
     meta_sel_mon: Vec<String>,
     meta_anchor_avail: Option<usize>,
@@ -818,22 +836,13 @@ struct JustQueryApp {
     tabs: Vec<Tab>,
     active_tab: usize,
     next_tab_id: u64,
-    cursor_ln: usize,
-    cursor_col: usize,
+    caret_line: usize,
+    caret_col: usize,
     focus_editor: bool,
     // result / connection
     connected: bool,
     control: Option<control::ControlHandle>, // the control connection's thread (liveness + kill switch)
-    // live attributes of the control connection, captured once at connect time and shown in the Session block
-    // on the active connection's settings tab.
-    // `main_pid` is the backend pid of the CONTROL connection (always free — the kill-switch);
-    // `main_conn_since` is its wall-clock start as "HH:MM:SS" (absolute, captured at connect via
-    // `dialog::now_hms()` — no chrono dependency); `main_ssl` is whether that connection is over
-    // TLS. All three reset to None on disconnect / break / reconnect (a reconnect opens a new
-    // session → new pid).
-    main_pid: Option<i32>,
-    main_conn_since: Option<String>,
-    main_ssl: Option<bool>,
+    session_info: Option<SessionInfo>, // the control connection's live attributes (the Session block)
     // in-flight main connect (background thread) → Ok((client, pid, ssl)) / Err(message)
     connect_rx: Option<std::sync::mpsc::Receiver<ConnectResult>>,
     connect_started: Option<std::time::Instant>, // when the attempt began (its deadline)
@@ -851,6 +860,7 @@ struct JustQueryApp {
     grid_sel: Option<GridSel>, // cell selection in the active result grid (for copy)
     grid_rows: std::collections::BTreeSet<usize>, // whole-row selection (visible indices) via the # gutter
     grid_row_anchor: Option<usize>, // anchor row for Alt range-extend of the row selection
+    grid_sel_tab: Option<u64>,      // the tab (stable id) the grid selection above was made on
     // window
     startup_frame: u8, // 0..: maximize first, then reveal the window (hidden until full-size)
     confirm: Option<ConfirmAction>,
@@ -877,7 +887,7 @@ struct JustQueryApp {
     // resizes) the active pill can be pushed off the right edge, so a change here also scrolls it
     // back into view — the leading tabs slide out of sight ("under" the dock) instead.
     tab_last_view_w: f32,
-    ac: complete::Autocomplete, // F6 completion popup state
+    autocomplete: complete::Autocomplete, // F6 completion popup state
     // virtualized editor: per-line highlight galley cache (keyed by line content)
     line_cache: codeeditor::LineCache,
     // theme the previous frame was painted with — detects a live theme switch so the galley
@@ -920,10 +930,7 @@ impl Default for JustQueryApp {
             last_activity_ping: None,
             pending_meta_settings: None,
             active_conn_id: None,
-            edit_interval: 30,
-            edit_budget: 1_000_000,
-            edit_idle: 300,
-            edit_schemas: None,
+            scan_draft: metadata::ScanDraft::default(),
             meta_sel_avail: Vec::new(),
             meta_sel_mon: Vec::new(),
             meta_anchor_avail: None,
@@ -931,14 +938,12 @@ impl Default for JustQueryApp {
             tabs: vec![],
             active_tab: 0,
             next_tab_id: 0,
-            cursor_ln: 1,
-            cursor_col: 1,
+            caret_line: 1,
+            caret_col: 1,
             focus_editor: false,
             connected: false,
             control: None,
-            main_pid: None,
-            main_conn_since: None,
-            main_ssl: None,
+            session_info: None,
             connect_rx: None,
             connect_started: None,
             pending_label: String::new(),
@@ -950,6 +955,7 @@ impl Default for JustQueryApp {
             grid_sel: None,
             grid_rows: std::collections::BTreeSet::new(),
             grid_row_anchor: None,
+            grid_sel_tab: None,
             startup_frame: 0,
             confirm: None,
             disconnect_confirm: false,
@@ -966,7 +972,7 @@ impl Default for JustQueryApp {
             tab_overflow: false,
             tab_last_active: 0,
             tab_last_view_w: 0.0,
-            ac: complete::Autocomplete::default(),
+            autocomplete: complete::Autocomplete::default(),
             line_cache: codeeditor::LineCache::default(),
             painted_theme: theme::current_theme(),
             kinetic: kinetic::KineticScroll::default(),
@@ -994,7 +1000,9 @@ impl JustQueryApp {
         if !t.is_editor() {
             return None;
         }
-        let Tab { doc, ed, .. } = t;
+        let Tab {
+            doc, editor: ed, ..
+        } = t;
         let TabDoc::Ready(d) = doc else { return None };
         if !ed.has_sel() {
             return None;
@@ -1002,7 +1010,7 @@ impl JustQueryApp {
         let text = ed.selection_text(d).ok()?;
         Some((text, ed.sel_start_line()))
     }
-    /// The active result sheet as a data grid (None on a Probe sheet / empty panel).
+    /// The active result sheet as a data grid (None on a Find sheet / empty panel).
     fn cur_data(&self) -> Option<&ResultSet> {
         self.cur().and_then(|t| t.cur_data())
     }
@@ -1024,7 +1032,7 @@ impl JustQueryApp {
         self.cur()
             .is_some_and(|t| matches!(t.kind, TabKind::Meta(_)))
     }
-    /// True when the active tab is the About / Updates page.
+    /// True when the active tab is the About page.
     fn is_about_tab(&self) -> bool {
         self.cur().is_some_and(|t| matches!(t.kind, TabKind::About))
     }
@@ -1088,14 +1096,36 @@ impl JustQueryApp {
         self.tabs.iter().position(|t| t.id == id)
     }
 
-    fn new_tab(&mut self) {
+    /// Append a tab of `kind` titled `title`, make it active and hand it back for the caller to
+    /// finish (a backing file, a loading document, a settings draft). THE one place a tab is
+    /// created and its stable id handed out.
+    fn push_tab(&mut self, title: String, kind: TabKind) -> &mut Tab {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        self.tabs.push(Tab::new(id, "Untitled".to_owned()));
+        let mut tab = Tab::new(id, title);
+        tab.kind = kind;
+        self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
+        &mut self.tabs[self.active_tab]
+    }
+
+    /// Make the first tab matching `is_wanted` the active one; `false` when there is none — the
+    /// "already open? just switch to it" half of every singleton-tab opener.
+    fn select_tab(&mut self, is_wanted: impl Fn(&Tab) -> bool) -> bool {
+        match self.tabs.iter().position(is_wanted) {
+            Some(i) => {
+                self.active_tab = i;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn new_tab(&mut self) {
+        self.push_tab("Untitled".to_owned(), TabKind::Sql);
         self.focus_editor = true; // focus the editor with the caret at the start
-        self.cursor_ln = 1;
-        self.cursor_col = 1;
+        self.caret_line = 1;
+        self.caret_col = 1;
     }
 
     /// Open (or re-select) the ACTIVE connection's settings tab — the status-bar identity chip links
@@ -1115,21 +1145,11 @@ impl JustQueryApp {
     /// like a normal editor tab keeps its buffer). Only a freshly-created tab syncs the staged
     /// settings from the active connection (so the body opens showing what's actually persisted).
     pub(crate) fn open_scan(&mut self) {
-        if let Some(i) = self
-            .tabs
-            .iter()
-            .position(|t| matches!(t.kind, TabKind::Scan))
-        {
-            self.active_tab = i;
+        if self.select_tab(|t| matches!(t.kind, TabKind::Scan)) {
             return;
         }
-        self.reload_meta_edits(); // fresh tab → show what's persisted on the active connection
-        let id = self.next_tab_id;
-        self.next_tab_id += 1;
-        let mut tab = Tab::new(id, "Scan".to_owned());
-        tab.kind = TabKind::Scan;
-        self.tabs.push(tab);
-        self.active_tab = self.tabs.len() - 1;
+        self.reload_scan_draft(); // fresh tab → show what's persisted on the active connection
+        self.push_tab("Scan".to_owned(), TabKind::Scan);
     }
 
     fn request_close_tab(&mut self, i: usize) {
@@ -1149,8 +1169,19 @@ impl JustQueryApp {
         if let Some(rp) = self.tabs[i].proc.as_ref() {
             rp.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        // abort a long SQL query with a server-side CancelRequest (the worker returns the client via
-        // ExecMsg::Done, but we discard it along with the tab)
+        // A statement still EXECUTING on the tab: end its backend over the control connection.
+        // The session is discarded with the tab, and the CancelRequest below is one
+        // unacknowledged packet — lost (a pooler, a dropped packet) or ignored by a backend that
+        // isn't checking for interrupts, it would leave the statement running on the server with
+        // no tab left to stop it from.
+        if self.tabs[i].executing
+            && let Some(control) = &self.control
+        {
+            control.terminate(self.tabs[i].backend_pid);
+        }
+        // …and the gentle way too: a server-side CancelRequest (all there is while the backend
+        // pid is still unknown). The worker returns the client via ExecMsg::Done to a channel
+        // nobody reads anymore, which drops — closes — it.
         if let Some(cancel) = self.tabs[i].exec_cancel.take() {
             connections::spawn_cancel(cancel);
         }
@@ -1174,6 +1205,27 @@ impl JustQueryApp {
         } else if i < self.active_tab {
             // a tab left of the active one went away: keep the SAME tab active (its index shifts)
             self.active_tab -= 1;
+        }
+    }
+
+    /// End, over the control connection, the backend of every tab with a statement still
+    /// executing — for the moments the sessions are discarded wholesale (disconnect, switching
+    /// connections, exit). A CancelRequest alone is one unacknowledged packet: lost, or ignored
+    /// by a backend that isn't checking for interrupts, and the statement outlives the session
+    /// that ran it. With `parked_too` the backends of parked result streams go as well — on exit
+    /// their worker threads die with the process before they could end them. A no-op without a
+    /// control connection (then the server is unreachable anyway).
+    pub(crate) fn terminate_tab_backends(&self, parked_too: bool) {
+        let Some(control) = &self.control else { return };
+        for t in &self.tabs {
+            if t.executing {
+                control.terminate(t.backend_pid);
+            }
+            if parked_too {
+                for stream in &t.streams {
+                    control.terminate(stream.pid);
+                }
+            }
         }
     }
 }
@@ -1209,6 +1261,21 @@ impl eframe::App for JustQueryApp {
             self.last_pointer,
             self.settings.editor.wheel_lines as f32,
         );
+    }
+
+    /// The window is closing for good. Nothing of ours may outlive it on the server: a
+    /// PostgreSQL backend only notices a vanished client when it next talks to it, so a long
+    /// statement would run on — and commit — after the app is gone, and a session whose thread
+    /// dies with the process never gets to close. So: end every working backend over the control
+    /// connection, close the idle sessions, and give the control thread a moment to deliver all
+    /// of it before `main` returns.
+    fn on_exit(&mut self) {
+        self.terminate_tab_backends(true);
+        self.reset_all_sessions();
+        self.stop_meta_actors();
+        if let Some(control) = self.control.take() {
+            control.shutdown(EXIT_GRACE);
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -1381,7 +1448,7 @@ impl JustQueryApp {
         // down to the bar with no chrome gutter between them.
         // …then the left dock claims the work area's left edge, pushing the tabs/editor right.
         // Only one of these renders per frame (each early-returns unless it owns the dock).
-        self.database_manager_panel(ui);
+        self.connection_manager_panel(ui);
         self.metadata_manager_panel(ui);
         self.settings_manager_panel(ui);
         self.tabbar(ui);
@@ -1390,6 +1457,14 @@ impl JustQueryApp {
         // The per-tab work-area toolbar is gone: the active tab's actions now live in the main
         // icon-toolbar (see icon_toolbar / editor_action_group), so the editor sheet sits flush
         // under the tabs with no chrome band between them.
+        // The grid selection is app-level state (one grid on screen at a time) but belongs to the
+        // tab it was made on: drop it when another tab has become active — otherwise the same
+        // row numbers light up in THAT tab's grid and Ctrl+C copies rows nobody selected.
+        let active_id = self.cur().map(|t| t.id);
+        if active_id != self.grid_sel_tab {
+            self.grid_sel_tab = active_id;
+            self.clear_grid_selection();
+        }
         // the single bottom result panel: SQL grids, status/errors, search results —
         // all in one tab strip (Run clears, Search adds)
         if self.cur().is_some_and(|t| t.panel_visible()) {
@@ -1399,12 +1474,9 @@ impl JustQueryApp {
         self.find_bar(ctx);
     }
 
-    /// Global editor shortcuts (file ops + find). Consumes the keys so widgets don't also act.
-    ///
-    /// Word navigation (Ctrl+←/→, Ctrl+Shift+←/→) is left to egui: since 0.34 its word boundary
-    /// is Unicode-aware (`is_word_char` = `c.is_alphanumeric() || c == '_'`, over
-    /// `split_word_bound_indices`), so Cyrillic etc. move word-by-word natively — no custom
-    /// interception needed (it was an ASCII-only-egui workaround).
+    /// App-level shortcuts: file ops, find, tab cycling, the four toolbar verbs (F7–F10), F6
+    /// completion, the theme toggle and undo / redo. Consumes the keys so widgets don't also act.
+    /// (Caret movement and editing keys belong to the editor itself — see `codeeditor`.)
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, Modifiers};
         let cmd = Modifiers::COMMAND;
@@ -1461,15 +1533,14 @@ impl JustQueryApp {
         }
         // F6 → open the completion popup (built in `editor` where the live caret is known)
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F6)) {
-            self.ac.request = true;
+            self.autocomplete.request = true;
             self.focus_editor = true;
         }
         if self.find_open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             self.close_find();
         }
-        // Ctrl+Shift+D — toggle Light/Dark (a Settings page behind a toolbar gear icon comes
-        // later). The galley-cache drop is handled by update_inner next frame, exactly like the
-        // old Appearance-menu path.
+        // Ctrl+Shift+D — toggle Light/Dark (the same switch as Settings → Appearance). The
+        // galley-cache drop is handled by update_inner next frame.
         if ctx.input_mut(|i| i.consume_key(cmd_shift, Key::D)) {
             let next = if theme::current_theme() == theme::AppTheme::Dark {
                 theme::AppTheme::Light
@@ -1480,8 +1551,9 @@ impl JustQueryApp {
             let before = self.settings.appearance.clone();
             self.settings.set_app_theme(next);
             let _ = self.settings.save(); // best effort: the shortcut shrugs a write error off
-                                          // an open Appearance tab whose draft was untouched follows the shortcut — otherwise it
-                                          // would light `*` with the OLD theme and its Save would flip the switch back
+
+            // an open Appearance tab whose draft was untouched follows the shortcut — otherwise
+            // it would light `*` with the OLD theme and its Save would flip the switch back
             let after = self.settings.appearance.clone();
             for t in &mut self.tabs {
                 if let (TabKind::Settings(settings::Section::Appearance), Some(d)) =
@@ -1592,7 +1664,7 @@ impl JustQueryApp {
         let Some(mut doc) = self.tabs[idx].take_doc() else {
             return;
         };
-        let mut ed = std::mem::take(&mut self.tabs[idx].ed);
+        let mut ed = std::mem::take(&mut self.tabs[idx].editor);
         // The editor is NEVER blocked — typing/autocomplete stay live even while a query, lazy fetch
         // or background search runs (the SQL text isn't used after launch; Search only reads a
         // snapshot).
@@ -1639,7 +1711,7 @@ impl JustQueryApp {
                 codeeditor::EditorCtx {
                     doc: &mut doc,
                     ed: &mut ed,
-                    lex: &mut t.lex,
+                    lex: &mut t.lex_cache,
                     line_cache,
                     search_hl: &mut t.search_hl,
                     pending_goto: &mut t.pending_goto,
@@ -1655,34 +1727,34 @@ impl JustQueryApp {
             )
         };
         edited |= out.edited;
-        self.cursor_ln = out.caret.0 + 1;
-        self.cursor_col = out.caret.1 + 1;
+        self.caret_line = out.caret.0 + 1;
+        self.caret_col = out.caret.1 + 1;
         if let Some(e) = out.error {
             self.error_modal = Some(e);
         }
 
         // ---- completion popup (anchored to this frame's editor geometry) ----
-        if self.ac.open && !self.ac.items.is_empty() && self.ac.tab == tab_id {
-            let (line, scol) = self.ac.start;
+        if self.autocomplete.open
+            && !self.autocomplete.items.is_empty()
+            && self.autocomplete.tab == tab_id
+        {
+            let (line, scol) = self.autocomplete.start;
             let ax = out.origin.x + scol as f32 * out.char_w;
             let ay = out.origin.y + (line + 1) as f32 * out.row_h + 2.0;
             self.completion_popup(ctx, tab_id, egui::pos2(ax, ay));
         }
-        if let Some(i) = self.ac.accept.take() {
-            if i < self.ac.items.len() {
-                let ins = self.ac.items[i].insert.clone();
-                let (sl, sc) = self.ac.start;
-                let chars: Vec<char> = doc.get_line(sl).chars().collect();
-                let mut e = sc.min(chars.len());
-                while e < chars.len() && codeeditor::is_word(chars[e]) {
-                    e += 1;
-                }
-                ed.select_range(&mut doc, (sl, sc), (sl, e));
-                ed.replace(&mut doc, &ins);
+        if let Some(i) = self.autocomplete.accept.take() {
+            if let Some(item) = self.autocomplete.items.get(i) {
+                complete::accept_completion(
+                    &mut doc,
+                    &mut ed,
+                    self.autocomplete.start,
+                    &item.insert,
+                );
                 self.focus_editor = true;
                 edited = true;
             }
-            self.ac.close();
+            self.autocomplete.close();
         }
 
         if edited {
@@ -1693,7 +1765,7 @@ impl JustQueryApp {
                 t.proc_status = None;
             }
         }
-        self.tabs[idx].ed = ed;
+        self.tabs[idx].editor = ed;
         self.tabs[idx].put_doc(doc);
     }
 
@@ -1714,7 +1786,7 @@ impl JustQueryApp {
         let Some(d) = t.doc_mut() else { return };
         search::spawn_search(d.snapshot(), query, std::sync::Arc::clone(&cancel), tx);
         t.search_hl.clear();
-        let tgt = t.upsert_probe(proc::Results::new());
+        let tgt = t.upsert_find_sheet(proc::Results::new());
         t.proc_target = Some(tgt);
         t.proc = Some(proc::RunningProc::new(rx, cancel));
         t.proc_status = Some(("Searching…".to_owned(), false));
@@ -1742,10 +1814,10 @@ impl JustQueryApp {
             let Some(rp) = proc_slot.as_mut() else {
                 continue;
             };
-            // the target search sheet (Probe) the batches are appended into
+            // the target Find sheet the batches are appended into
             let mut target: Option<&mut proc::Results> = match *proc_target {
                 Some(ti) => match panel.get_mut(ti) {
-                    Some(ResultTab::Probe(res)) => Some(res),
+                    Some(ResultTab::Find(res)) => Some(res),
                     _ => None,
                 },
                 None => None,
@@ -1815,7 +1887,7 @@ impl JustQueryApp {
         let n = target
             .and_then(|ti| self.tabs[i].panel.get(ti))
             .map_or(0, |s| match s {
-                ResultTab::Probe(res) => res.len(),
+                ResultTab::Find(res) => res.len(),
                 _ => 0,
             });
         let msg: (String, bool) = match fin {
@@ -1883,16 +1955,16 @@ impl JustQueryApp {
     }
 
     /// The F6 completion popup: a floating list anchored at `anchor`. Mouse hover moves the
-    /// selection; a click records the row in `ac.accept` (applied by the editor once `text` is back
-    /// in scope). Keyboard navigation is handled in `editor`, before the TextEdit runs.
+    /// selection; a click records the row in `autocomplete.accept` (applied by `code_editor` right after
+    /// the popup). Keyboard navigation is handled before the editor runs (`editor_completion`).
     fn completion_popup(&mut self, ctx: &egui::Context, tab_id: u64, anchor: egui::Pos2) {
         use complete::AcKind;
         let row_h = 20.0;
         let max_rows = 9usize;
-        let n = self.ac.items.len();
+        let n = self.autocomplete.items.len();
         let dw = ctx.fonts_mut(|f| f.glyph_width(&code_font(CODE_SIZE), '0'));
         let maxlen = self
-            .ac
+            .autocomplete
             .items
             .iter()
             .map(|it| it.label.chars().count())
@@ -1932,10 +2004,10 @@ impl JustQueryApp {
                                 // virtualized: only the visible rows are laid out
                                 ui.set_width(w);
                                 ui.spacing_mut().item_spacing.y = 0.0;
-                                let sel = self.ac.sel;
+                                let sel = self.autocomplete.sel;
                                 for i in range {
                                     let (label, kind) = {
-                                        let it = &self.ac.items[i];
+                                        let it = &self.autocomplete.items[i];
                                         (it.label.as_str(), it.kind)
                                     };
                                     let (rect, resp) = ui.allocate_exact_size(
@@ -1970,10 +2042,10 @@ impl JustQueryApp {
                                         col,
                                     );
                                     if hov {
-                                        self.ac.sel = i;
+                                        self.autocomplete.sel = i;
                                     }
                                     if resp.clicked() {
-                                        self.ac.accept = Some(i);
+                                        self.autocomplete.accept = Some(i);
                                     }
                                 }
                             });

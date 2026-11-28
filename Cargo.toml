@@ -2,7 +2,7 @@
 name = "justquery"
 version = "0.12.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.95"
 description = "JustQuery — a minimalist PostgreSQL IDE"
 authors = ["votinvv <votin88@gmail.com>"]
 license = "Apache-2.0"

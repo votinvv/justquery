@@ -12,7 +12,7 @@ use crate::theme::p;
 use eframe::egui;
 use egui::{CornerRadius, Rect, Vec2};
 
-/// Scrollbar thickness (solid, flush against the edge; the width is reserved while its bar is shown).
+/// Scrollbar thickness. The bars are overlays flush against the edge — they reserve no space.
 pub const BAR: f32 = 8.0;
 
 /// Bar axis: vertical (scrolls Y) or horizontal (scrolls X).
@@ -249,8 +249,7 @@ pub fn intercept_notches(
             ..
         } if !(modifiers.command || modifiers.ctrl) => {
             // a trackpad (and kinetic.rs's momentum) reports fractional lines — not a notch
-            let frac = |v: f32| (v - v.round()).abs() > 0.01;
-            if frac(delta.x) || frac(delta.y) {
+            if crate::kinetic::is_trackpad_delta(*delta) {
                 return true;
             }
             let over = pos.is_some_and(|p| {
@@ -312,7 +311,8 @@ impl Fade {
         const HOLD: f64 = 0.9; // fully visible this long after the last activity
         const FADE: f32 = 0.22; // then ease over this
         const OPACITY: f32 = 0.65; // semi-transparent, so the content shows through
-                                   // one input read per call (it runs every frame for every grid / editor / list)
+
+        // one input read per call (it runs every frame for every grid / editor / list)
         let (now, dt, pointer_active) = ui.input(|i| {
             (
                 i.time,

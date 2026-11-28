@@ -86,10 +86,10 @@ fn move_col(order: &mut Vec<usize>, from: usize, to: usize) -> Option<usize> {
 /// Rectangular cell selection (anchor + focus). Columns are DISPLAY POSITIONS.
 #[derive(Clone, Copy)]
 pub(crate) struct GridSel {
-    ar: usize,
-    ac: usize,
-    fr: usize,
-    fc: usize,
+    anchor_row: usize,
+    anchor_col: usize,
+    focus_row: usize,
+    focus_col: usize,
 }
 
 /// What the grid frame asks the caller to apply.
@@ -172,13 +172,13 @@ fn copy_row(out: &mut String, row: &Row, cols: &[usize]) {
 /// Draw the grid: `rows` rows, cells are requested from `row(i)` (the values in data order),
 /// `row_err(i)` — whether the row has an error (red bar + red text in `err_col`).
 /// `row` returns a [`Cow`]: the data path borrows the stored row (no per-frame allocation on the
-/// draw hot path), the probe path synthesizes and owns it.
+/// draw hot path), the Find sheet synthesizes and owns it.
 /// `offset` — scroll (f64 px on both axes), lives in the caller. `fade` — the
 /// disappearing-overlay scrollbar fade state, also caller-owned (per result-tab).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn result_grid<'r>(
     ui: &mut egui::Ui,
-    gm: &GridModel,
+    model: &GridModel,
     rows: usize,
     sel: Option<GridSel>,
     row: &dyn Fn(usize) -> std::borrow::Cow<'r, Row>,
@@ -195,9 +195,10 @@ pub(crate) fn result_grid<'r>(
     let header_h = HEADER_H;
     let row_h = BASE_ROW_H;
     let pad = crate::theme::TEXT_INSET; // cell text inset — the shared knob (theme.rs)
-                                        // The result grid shares the editor's font family (JetBrains Mono + the icon-font fallback, so
-                                        // PUA glyphs in cells render correctly), one point smaller than the editor (`GRID_SIZE` = 12):
-                                        // dense data grids read cleaner, and the column-width heuristic is calibrated to 12pt.
+
+    // The result grid shares the editor's font family (JetBrains Mono + the icon-font fallback, so
+    // PUA glyphs in cells render correctly), one point smaller than the editor (`GRID_SIZE` = 12):
+    // dense data grids read cleaner, and the column-width heuristic is calibrated to 12pt.
     let mono = code_font_regular(GRID_SIZE);
     // "#" column: width tracks the digit count of the largest row number, exactly like the editor's
     // gutter (6 px left + 8 px right padding), so it grows as the lazy stream scrolls in more rows.
@@ -207,13 +208,13 @@ pub(crate) fn result_grid<'r>(
     let num_w = (glyph_w * num_digits as f32).ceil()
         + crate::theme::GUTTER_PAD_L
         + crate::theme::GUTTER_PAD_R;
-    let ncols = gm.columns.len();
-    let order: Vec<usize> = if gm.col_order.len() == ncols {
-        gm.col_order.clone()
+    let ncols = model.columns.len();
+    let order: Vec<usize> = if model.col_order.len() == ncols {
+        model.col_order.clone()
     } else {
         (0..ncols).collect()
     };
-    let dwidths: Vec<f32> = order.iter().map(|&d| gm.widths[d]).collect();
+    let dwidths: Vec<f32> = order.iter().map(|&d| model.widths[d]).collect();
     let cols_w: f32 = dwidths.iter().sum();
 
     // row geometry: fixed-height rows
@@ -365,7 +366,7 @@ pub(crate) fn result_grid<'r>(
     if let Some((src, tgt)) = drop {
         skip = move_col(&mut layout, src, tgt);
     }
-    let lwidths: Vec<f32> = layout.iter().map(|&d| gm.widths[d]).collect();
+    let lwidths: Vec<f32> = layout.iter().map(|&d| model.widths[d]).collect();
 
     // --- column resize (handles on the right edge of the headers) -----------------
     let mut resize: Option<(usize, f32)> = None;
@@ -389,14 +390,16 @@ pub(crate) fn result_grid<'r>(
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
             }
             if rh.dragged() {
-                resize = Some((d, (gm.widths[d] + rh.drag_delta().x).clamp(40.0, 2000.0)));
+                resize = Some((d, (model.widths[d] + rh.drag_delta().x).clamp(40.0, 2000.0)));
             }
         }
     }
 
     // --- cell selection (data area) + whole-row selection ("#" gutter) -----------------
     // a selection carried over from another sheet / tab is valid only on this grid's shape
-    let mut new_sel = sel.filter(|s| s.ar.max(s.fr) < rows && s.ac.max(s.fc) < order.len());
+    let mut new_sel = sel.filter(|s| {
+        s.anchor_row.max(s.focus_row) < rows && s.anchor_col.max(s.focus_col) < order.len()
+    });
     let mut copy = None;
     let mut clicked_row = None;
     let mut row_click: Option<(usize, bool, bool)> = None;
@@ -410,10 +413,10 @@ pub(crate) fn result_grid<'r>(
             if let (Some(r), Some(c)) = (r, col_at(pp.x)) {
                 if resp.drag_started() || resp.clicked() {
                     new_sel = Some(GridSel {
-                        ar: r,
-                        ac: c,
-                        fr: r,
-                        fc: c,
+                        anchor_row: r,
+                        anchor_col: c,
+                        focus_row: r,
+                        focus_col: c,
                     });
                     clear_rows = true; // a fresh cell interaction supersedes any row selection
                 }
@@ -421,8 +424,8 @@ pub(crate) fn result_grid<'r>(
                     clicked_row = Some(r);
                 } else if resp.dragged() {
                     new_sel = new_sel.map(|mut s| {
-                        s.fr = r;
-                        s.fc = c;
+                        s.focus_row = r;
+                        s.focus_col = c;
                         s
                     });
                 }
@@ -456,10 +459,13 @@ pub(crate) fn result_grid<'r>(
             }
             copy = Some(out);
         } else if let Some(s) = new_sel.filter(|_| rows > 0 && !order.is_empty()) {
-            let r0 = s.ar.min(s.fr);
-            let r1 = s.ar.max(s.fr).min(rows.saturating_sub(1));
-            let c0 = s.ac.min(s.fc);
-            let c1 = s.ac.max(s.fc).min(order.len().saturating_sub(1));
+            let r0 = s.anchor_row.min(s.focus_row);
+            let r1 = s.anchor_row.max(s.focus_row).min(rows.saturating_sub(1));
+            let c0 = s.anchor_col.min(s.focus_col);
+            let c1 = s
+                .anchor_col
+                .max(s.focus_col)
+                .min(order.len().saturating_sub(1));
             // Newline separates rows only — no trailing one, so copying a single cell
             // yields just its value (no stray line break on paste).
             let mut out = String::new();
@@ -474,10 +480,10 @@ pub(crate) fn result_grid<'r>(
     }
     let selr = new_sel.map(|s| {
         (
-            s.ar.min(s.fr),
-            s.ar.max(s.fr),
-            s.ac.min(s.fc),
-            s.ac.max(s.fc),
+            s.anchor_row.min(s.focus_row),
+            s.anchor_row.max(s.focus_row),
+            s.anchor_col.min(s.focus_col),
+            s.anchor_col.max(s.focus_col),
         )
     });
 
@@ -639,7 +645,7 @@ pub(crate) fn result_grid<'r>(
         .text(
             egui::pos2(cell.left() + pad, cell.center().y),
             egui::Align2::LEFT_CENTER,
-            &gm.columns[d],
+            &model.columns[d],
             // header = same font/weight as the data; the `grid_header` background tint alone marks it
             mono.clone(),
             p().text,
@@ -817,7 +823,7 @@ pub(crate) fn result_grid<'r>(
         gp.with_clip_rect(gh_hdr).text(
             egui::pos2(gh_hdr.left() + pad, gh_hdr.center().y),
             egui::Align2::LEFT_CENTER,
-            &gm.columns[d],
+            &model.columns[d],
             mono.clone(),
             p().accent,
         );

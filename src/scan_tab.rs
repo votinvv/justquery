@@ -1,34 +1,42 @@
-//! The metadata-collector pages, split into two singleton tabs. **Session** is a live view of the
-//! control connection (server / db / user / pid / since / ssl); **Scan** is the metadata-scan
-//! controls — enable / disable, interval, budget, a two-pane monitored-schema picker and a short
-//! activity log. Both render on the silvery data sheet and carry NO buttons of their own — the
-//! actions live on the main toolbar (Scan: Execute/Stop = enable/disable, Save = Apply). Setting
-//! edits are staged in `self.edit_*` and pushed to the running collector + persisted to the active
-//! `.conn` file on Apply. The status-bar `scan` chip opens the Scan tab; the connection chip opens
-//! the Session tab.
+//! The **Scan** tab — the metadata scanner's page, a singleton opened from the status-bar `scan`
+//! chip: its live state, the three numeric settings (interval / sleep-after-idle / budget), a
+//! two-pane monitored-schema picker and a short activity log. It renders on the silvery data
+//! sheet and carries NO buttons of its own — the actions live on the main toolbar (Execute / Stop
+//! = enable / disable the scanner, Save = Apply). Setting edits are staged in
+//! `JustQueryApp::scan_draft` and, on Apply, pushed to the running collector and persisted with
+//! the active connection (`connections.json`).
 
 use crate::theme::p;
 use crate::widgets::{list_pane, style_scrollbar, transfer_btn};
 use crate::SPACE_2;
-use crate::{connections, ic, metadata, theme, JustQueryApp};
+use crate::{connections, metadata, theme, JustQueryApp};
 use eframe::egui;
 use egui::{Align, Color32, Id, Layout, Margin, RichText, Sense, Vec2};
 
-/// The scanner lifecycle as a single (icon, word, colour, tooltip). Used by the Scan tab and by the
-/// status-bar `scan` chip. **active** green covers both an in-progress scan and the "cooldown" wait
-/// between scans; **asleep** is also green — it's a healthy idle that resumes on activity (distinct
-/// from a problem); **stopped** red covers everything that halted scanning — user-disabled, over
-/// budget or a scan error. Just the state word, no reasons: the reason for a stop is the last
-/// activity-log line.
-pub(crate) fn scan_state(
-    st: &metadata::CollectorStatus,
-) -> (&'static str, &'static str, Color32, &'static str) {
-    if st.stopped || st.last_error.is_some() {
-        (ic::SCAN, "stopped", p().danger, "Scan — stopped")
-    } else if st.asleep {
-        (ic::SCAN, "asleep", p().ok, "Scan — asleep")
+/// The scanner lifecycle as it is shown: the state word, its colour and the chip's tooltip.
+pub(crate) struct ScanState {
+    pub word: &'static str,
+    pub color: Color32,
+    pub tooltip: &'static str,
+}
+
+/// The scanner lifecycle for the Scan tab's title and the status-bar `scan` chip. **active**
+/// green covers both an in-progress scan and the "cooldown" wait between scans; **asleep** is also
+/// green — it's a healthy idle that resumes on activity (distinct from a problem); **stopped** red
+/// covers everything that halted scanning — user-disabled, over budget or a scan error. Just the
+/// state word, no reasons: the reason for a stop is the last activity-log line.
+pub(crate) fn scan_state(status: &metadata::CollectorStatus) -> ScanState {
+    let (word, color, tooltip) = if status.stopped || status.last_error.is_some() {
+        ("stopped", p().danger, "Scan — stopped")
+    } else if status.asleep {
+        ("asleep", p().ok, "Scan — asleep")
     } else {
-        (ic::SCAN, "active", p().ok, "Scan — active")
+        ("active", p().ok, "Scan — active")
+    };
+    ScanState {
+        word,
+        color,
+        tooltip,
     }
 }
 
@@ -44,11 +52,11 @@ impl JustQueryApp {
         let mut set_schemas: Option<Option<Vec<String>>> = None;
         let st = self.collector_status.clone();
         let broken = self.conn_lost.is_some();
-        // settings are staged in self.edit_* and only pushed on Apply (toolbar Save); bind locals,
-        // write back after the render
-        let mut interval = self.edit_interval;
-        let mut budget = self.edit_budget;
-        let mut idle = self.edit_idle;
+        // settings are staged in `scan_draft` and only pushed on Apply (toolbar Save); bind
+        // locals, write back after the render
+        let mut interval = self.scan_draft.interval;
+        let mut budget = self.scan_draft.budget;
+        let mut idle = self.scan_draft.idle;
 
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(p().panel2).inner_margin(self.island_margin()))
@@ -86,9 +94,13 @@ impl JustQueryApp {
                                             .color(p().text),
                                     );
                                     ui.add_space(SPACE_2);
-                                    let (_, word, col, _) = scan_state(&st);
-                                    ui.label(RichText::new("●").color(col));
-                                    ui.label(RichText::new(word).color(col).size(crate::LABEL_SIZE));
+                                    let state = scan_state(&st);
+                                    ui.label(RichText::new("●").color(state.color));
+                                    ui.label(
+                                        RichText::new(state.word)
+                                            .color(state.color)
+                                            .size(crate::LABEL_SIZE),
+                                    );
                                 });
                                 if broken {
                                     ui.add_space(2.0);
@@ -147,7 +159,7 @@ impl JustQueryApp {
                                     .map(|s| s.schemas.clone())
                                     .unwrap_or_default();
                                 let mon_set: std::collections::HashSet<&String> =
-                                    match &self.edit_schemas {
+                                    match &self.scan_draft.schemas {
                                         None => all_schemas.iter().collect(),
                                         Some(list) => list.iter().collect(),
                                     };
@@ -339,12 +351,12 @@ impl JustQueryApp {
                     });
                 });
 
-        // write staged field edits back to the buffers (in-memory until Apply on the toolbar)
-        self.edit_interval = interval;
-        self.edit_budget = budget;
-        self.edit_idle = idle;
-        if let Some(s) = set_schemas {
-            self.edit_schemas = s;
+        // write the staged edits back to the draft (in memory until Apply on the toolbar)
+        self.scan_draft.interval = interval;
+        self.scan_draft.budget = budget;
+        self.scan_draft.idle = idle;
+        if let Some(schemas) = set_schemas {
+            self.scan_draft.schemas = schemas;
         }
     }
 
@@ -361,68 +373,55 @@ impl JustQueryApp {
         self.apply_meta_setting(|c| c.meta_enabled = on);
     }
 
-    /// Push the staged setting edits (`edit_*`) to the live collector and persist them. The Scan
+    /// Push the staged settings (`scan_draft`) to the live collector and persist them. The Scan
     /// tab's toolbar Save (Apply) calls this.
-    pub(crate) fn apply_meta_edits(&mut self) {
-        let (i, b, d, s) = (
-            self.edit_interval,
-            self.edit_budget,
-            self.edit_idle,
-            self.edit_schemas.clone(),
-        );
+    pub(crate) fn apply_scan_draft(&mut self) {
+        let draft = self.scan_draft.clone();
         if let Some(h) = &self.collector {
-            h.set_interval(i);
-            h.set_budget(b);
-            h.set_idle(d);
-            h.set_schemas(s.clone());
+            h.set_interval(draft.interval);
+            h.set_budget(draft.budget);
+            h.set_idle(draft.idle);
+            h.set_schemas(draft.schemas.clone());
         }
-        self.apply_meta_setting(move |c| {
-            c.meta_interval = i;
-            c.meta_budget = b;
-            c.meta_idle = d;
-            c.meta_schemas = s.clone();
+        self.apply_meta_setting(|c| {
+            c.meta_interval = draft.interval;
+            c.meta_budget = draft.budget;
+            c.meta_idle = draft.idle;
+            c.meta_schemas = draft.schemas;
         });
     }
 
-    /// True when the staged scan settings (`edit_*`) differ from what's persisted on the active
-    /// connection — i.e. there's something for Apply (the Scan tab's toolbar Save) to do. With no
-    /// active connection, or while the connection is broken (the body is disabled then — nothing to
-    /// apply to a dead collector), there's nothing to apply.
-    pub(crate) fn can_apply_scan(&self) -> bool {
-        if self.conn_lost.is_some() {
-            return false;
-        }
-        let stored = self
-            .active_conn_id
-            .and_then(|id| self.connections.iter().find(|c| c.id == id));
-        stored.is_some_and(|c| {
-            self.edit_interval != c.meta_interval
-                || self.edit_budget != c.meta_budget
-                || self.edit_idle != c.meta_idle
-                || self.edit_schemas != c.meta_schemas
-        })
+    /// The saved entry of the active connection, if there is one.
+    fn active_connection(&self) -> Option<&connections::Connection> {
+        let id = self.active_conn_id?;
+        self.connections.iter().find(|c| c.id == id)
     }
 
-    /// Reload the staged setting buffers from the active connection (discard unapplied edits).
-    pub(crate) fn reload_meta_edits(&mut self) {
-        let Some(id) = self.active_conn_id else {
-            return;
-        };
-        if let Some(c) = self.connections.iter().find(|c| c.id == id) {
-            self.edit_interval = c.meta_interval;
-            self.edit_budget = c.meta_budget;
-            self.edit_idle = c.meta_idle;
-            self.edit_schemas = c.meta_schemas.clone();
+    /// True when the staged scan settings differ from what's persisted on the active connection
+    /// — i.e. there's something for Apply (the Scan tab's toolbar Save) to do. With no active
+    /// connection, or while the connection is broken (the body is disabled then — nothing to
+    /// apply to a dead collector), there's nothing to apply.
+    pub(crate) fn can_apply_scan(&self) -> bool {
+        self.conn_lost.is_none()
+            && self
+                .active_connection()
+                .is_some_and(|c| self.scan_draft != metadata::ScanDraft::from(c))
+    }
+
+    /// Reload the staged settings from the active connection (discarding unapplied edits).
+    pub(crate) fn reload_scan_draft(&mut self) {
+        if let Some(draft) = self.active_connection().map(metadata::ScanDraft::from) {
+            self.scan_draft = draft;
         }
     }
 
     /// Apply a change to the active connection's metadata settings and persist all connections.
-    fn apply_meta_setting(&mut self, f: impl Fn(&mut connections::Connection)) {
+    fn apply_meta_setting(&mut self, change: impl FnOnce(&mut connections::Connection)) {
         let Some(id) = self.active_conn_id else {
             return;
         };
         if let Some(c) = self.connections.iter_mut().find(|c| c.id == id) {
-            f(c);
+            change(c);
             self.persist_connections();
         }
     }

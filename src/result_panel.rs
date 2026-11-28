@@ -1,4 +1,4 @@
-//! The bottom result panel: the sheet strip, its toolbar (the fetch verbs), the grid / probe
+//! The bottom result panel: the sheet strip, its toolbar (the fetch verbs), the grid / Find
 //! body and the cell / row selection model it feeds.
 
 use crate::*;
@@ -6,7 +6,7 @@ use crate::*;
 impl JustQueryApp {
     /// The active tab's result-panel labels + leading marks (one per sheet). A SQL data sheet gets a
     /// table glyph tinted by state with `(N rows)` / `(N… rows)`; while it loads the first page of the
-    /// initial run it spins and shows `(elapsed)`. The Probe (Find) sheet keeps the find glyph.
+    /// initial run it spins and shows `(elapsed)`. The Find sheet keeps the find glyph.
     pub(crate) fn result_strip(&self) -> (Vec<String>, Vec<widgets::TabMark>) {
         let Some(t) = self.cur() else {
             return (Vec::new(), Vec::new());
@@ -19,7 +19,7 @@ impl JustQueryApp {
                 ResultTab::Data(rs) => {
                     data_count += 1;
                     let base = rs.label();
-                    if rs.fetching && t.run_timing {
+                    if rs.fetching && t.executing {
                         // still loading (initial first page, or a Refresh) → spinner; name only (the
                         // run timer lives in the status bar now)
                         labels.push(base.to_owned());
@@ -45,7 +45,7 @@ impl JustQueryApp {
                         });
                     }
                 }
-                ResultTab::Probe(_) => {
+                ResultTab::Find(_) => {
                     labels.push("Find".to_owned());
                     marks.push(widgets::TabMark {
                         spinning: false,
@@ -61,7 +61,7 @@ impl JustQueryApp {
         // once a statement has errored the batch stops there, so the remaining statements won't run —
         // suppress the pending placeholder (avoids a phantom spinner tab in the frame before Done lands)
         let aborted = matches!(t.panel.last(), Some(ResultTab::Data(rs)) if rs.err);
-        if t.run_timing && !aborted && data_count < t.run_stmt_count {
+        if t.executing && !aborted && data_count < t.run_stmt_count {
             // name the pending tab from the statement's entity immediately (not a generic "Result")
             let base = t
                 .run_labels
@@ -89,7 +89,7 @@ impl JustQueryApp {
             .clamp(120.0, max_h);
         // maximize state also lives with the tab, so one tab's full-screen result doesn't
         // carry over to another
-        let mut full = self.cur().is_some_and(|t| t.result_full);
+        let mut full = self.cur().is_some_and(|t| t.result_maximized);
         // full mode: fill exactly the remaining work area (above the status bar + bottom border),
         // so the editor collapses and the result never overlaps the status bar.
         let panel_h = if full { ui.available_height() } else { rh };
@@ -288,7 +288,7 @@ impl JustQueryApp {
         // persist the (possibly dragged / auto-sized) height + maximize state back onto the active tab
         if let Some(t) = self.cur_mut() {
             t.result_height = rh;
-            t.result_full = full;
+            t.result_maximized = full;
         }
     }
 
@@ -316,33 +316,17 @@ impl JustQueryApp {
         // grids are never lazy+more), and the `else if` only reaches it when !armed. A fully-fetched
         // grid (lazy=false, more=false, !stale) falls through to the inert branch.
         let stale = self.cur_data().is_some_and(|r| r.stale);
-        if armed {
-            if qbtn_sm(ui, ic::FETCH_NEXT, p().text, "Fetch next page").clicked() {
+        if armed || stale {
+            let fetch_all_tip =
+                format!("Fetch to end (+{} MB)", self.settings.results.fetch_warn_mb);
+            let next = qbtn_sm(ui, ic::FETCH_NEXT, p().text, "Fetch next page").clicked();
+            let all = qbtn_sm(ui, ic::FETCH_ALL, p().text, &fetch_all_tip).clicked();
+            if !armed && (next || all) {
+                self.fetch_closed_notice();
+            } else if next {
                 self.fetch_more();
-            }
-            if qbtn_sm(
-                ui,
-                ic::FETCH_ALL,
-                p().text,
-                &format!("Fetch to end (+{} MB)", self.settings.results.fetch_warn_mb),
-            )
-            .clicked()
-            {
+            } else if all {
                 self.fetch_all();
-            }
-        } else if stale {
-            if qbtn_sm(ui, ic::FETCH_NEXT, p().text, "Fetch next page").clicked() {
-                self.fetch_closed_notice();
-            }
-            if qbtn_sm(
-                ui,
-                ic::FETCH_ALL,
-                p().text,
-                &format!("Fetch to end (+{} MB)", self.settings.results.fetch_warn_mb),
-            )
-            .clicked()
-            {
-                self.fetch_closed_notice();
             }
         } else {
             qbtn_off_sm(ui, ic::FETCH_NEXT, "Fetch next page");
@@ -384,7 +368,7 @@ impl JustQueryApp {
     }
 
     /// Fold a grid frame's selection output into the app state — one rule shared by the data and
-    /// probe sheets: a "#"-gutter click drives the whole-row selection, a column reorder just drops
+    /// Find sheets: a "#"-gutter click drives the whole-row selection, a column reorder just drops
     /// the cell selection, anything else adopts the grid's cell selection (clearing the row
     /// selection when a fresh cell interaction superseded it).
     pub(crate) fn apply_grid_selection(&mut self, out: &grid::GridOutput) {
@@ -402,7 +386,7 @@ impl JustQueryApp {
         }
     }
 
-    /// Render the active result sheet: a data grid (SQL result / status) or a probe
+    /// Render the active result sheet: a data grid (SQL result / status) or the Find sheet
     /// (search matches). A click links back to the editor (status error line, search match
     /// position). During a still-empty run it shows a soft placeholder.
     pub(crate) fn result_body(&mut self, ui: &mut egui::Ui) {
@@ -463,7 +447,7 @@ impl JustQueryApp {
                 let mut fade = rs.fade;
                 let out = grid::result_grid(
                     ui,
-                    &rs.gm,
+                    &rs.grid,
                     rows,
                     sel,
                     &row,
@@ -488,7 +472,7 @@ impl JustQueryApp {
                         || out.row_click.is_some());
                 rs.scroll = scroll;
                 rs.fade = fade;
-                rs.gm.apply(&out);
+                rs.grid.apply(&out);
                 if let Some((col, additive)) = out.sort_click {
                     rs.toggle_sort(col, additive);
                     rs.scroll.0 = 0.0; // jump to the top so the new order is visible
@@ -502,7 +486,7 @@ impl JustQueryApp {
                     goto = Some((line.saturating_sub(1), 0));
                 }
             }
-            ResultTab::Probe(res) => {
+            ResultTab::Find(res) => {
                 let count = res.len();
                 let row = |r: usize| std::borrow::Cow::Owned(res.row_values(r));
                 let err = |_r: usize| false;
@@ -535,7 +519,8 @@ impl JustQueryApp {
             }
         }
         self.tabs[i].panel[idx] = sheet; // put the sheet back
-                                         // a still-loading grid (a first page / a Refresh with no rows yet) → the activity pill
+
+        // a still-loading grid (a first page / a Refresh with no rows yet) → the activity pill
         let loading =
             self.tabs[i].running && self.tabs[i].cur_data().is_some_and(|rs| rs.rows.is_empty());
         if loading {

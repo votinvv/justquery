@@ -1,9 +1,10 @@
 //! SQL editor assistance: the F6 completion popup's data layer + the Smart-Tab edit and the
 //! completion key plumbing that runs BEFORE the virtual editor each frame.
 //!
-//! The completer reads the live in-memory catalog (`JustQueryApp::meta_view`): on an empty context it
-//! offers schemas; after `schema.` it offers that schema's relations; after `alias.` it resolves the
-//! alias against the statement's FROM/JOIN list and offers that relation's columns.
+//! The completer reads the live in-memory catalog (the store the scanner keeps current): on an
+//! empty context it offers schemas; after `schema.` it offers that schema's relations; after
+//! `alias.` it resolves the alias against the statement's FROM/JOIN list and offers that
+//! relation's columns.
 
 use crate::codeeditor;
 use crate::doc::{Document, Pos};
@@ -52,6 +53,34 @@ impl Autocomplete {
 }
 
 use crate::codeeditor::is_word;
+
+/// Column where the word ending at `col` starts — the completion prefix is `chars[start..col]`.
+fn word_start(chars: &[char], col: usize) -> usize {
+    let mut start = col.min(chars.len());
+    while start > 0 && is_word(chars[start - 1]) {
+        start -= 1;
+    }
+    start
+}
+
+/// Accept a suggestion: the whole word at `start` — the typed prefix AND any tail right of the
+/// caret — is replaced with `insert`. Shared by the keyboard (Enter / Tab) and a mouse click.
+pub(crate) fn accept_completion(
+    doc: &mut Document,
+    ed: &mut codeeditor::EditorState,
+    start: Pos,
+    insert: &str,
+) {
+    let (line, col) = start;
+    let word_len = doc
+        .get_line(line)
+        .chars()
+        .skip(col)
+        .take_while(|c| is_word(*c))
+        .count();
+    ed.select_range(doc, start, (line, col + word_len));
+    ed.replace(doc, insert);
+}
 
 /// Smart Tab (PL/SQL-Developer style): the spaces to insert at column `col` to reach the next
 /// "hook" — the start of the next word on the previous line `prev` that lies right of the caret.
@@ -284,16 +313,13 @@ fn table_items(store: &metadata::MetaStore, schema: &str) -> Vec<AcItem> {
 }
 
 impl JustQueryApp {
-    /// Build the completion list for the caret context (called on F6). Sets `ac.start`/`ac.all` and
+    /// Build the completion list for the caret context (called on F6). Sets `autocomplete.start`/`autocomplete.all` and
     /// opens the popup if anything matched the current prefix.
-    pub(crate) fn ac_build(&mut self, doc: &mut Document, caret: Pos, tab_id: u64) {
+    pub(crate) fn build_completions(&mut self, doc: &mut Document, caret: Pos, tab_id: u64) {
         let line = caret.0.min(doc.line_count() - 1);
         let chars: Vec<char> = doc.get_line(line).chars().collect();
         let caret_col = caret.1.min(chars.len());
-        let mut ws = caret_col;
-        while ws > 0 && is_word(chars[ws - 1]) {
-            ws -= 1;
-        }
+        let ws = word_start(&chars, caret_col);
         let prefix: String = chars[ws..caret_col].iter().collect();
         let dotted = ws > 0 && chars[ws - 1] == '.';
 
@@ -309,11 +335,7 @@ impl JustQueryApp {
         let all: Vec<AcItem> = if dotted {
             // qualifier = the word just before the dot
             let qe = ws - 1;
-            let mut qs = qe;
-            while qs > 0 && is_word(chars[qs - 1]) {
-                qs -= 1;
-            }
-            let qual: String = chars[qs..qe].iter().collect();
+            let qual: String = chars[word_start(&chars, qe)..qe].iter().collect();
             // schema first: `schema.` → that schema's relations (works for system schemas like
             // pg_catalog too, even when they aren't in the dropdown's `schemas` list)
             if is_known_schema(store, &qual) {
@@ -339,13 +361,13 @@ impl JustQueryApp {
         };
         drop(guard);
 
-        self.ac.tab = tab_id;
-        self.ac.start = (line, ws);
-        self.ac.all = all;
-        self.ac.last_prefix = None; // new context → force the first filtering pass
-        self.ac.sel = 0;
-        self.ac_refilter(&prefix);
-        self.ac.open = !self.ac.items.is_empty();
+        self.autocomplete.tab = tab_id;
+        self.autocomplete.start = (line, ws);
+        self.autocomplete.all = all;
+        self.autocomplete.last_prefix = None; // new context → force the first filtering pass
+        self.autocomplete.sel = 0;
+        self.filter_completions(&prefix);
+        self.autocomplete.open = !self.autocomplete.items.is_empty();
     }
 
     /// F6 completion: build on request, track the prefix, drive the popup keys, accept on
@@ -359,13 +381,13 @@ impl JustQueryApp {
         tab_id: u64,
     ) -> bool {
         use egui::{Key, Modifiers};
-        if self.ac.open && self.ac.tab != tab_id {
-            self.ac.close();
+        if self.autocomplete.open && self.autocomplete.tab != tab_id {
+            self.autocomplete.close();
         }
-        if std::mem::take(&mut self.ac.request) {
-            self.ac_build(doc, ed.caret(), tab_id);
+        if std::mem::take(&mut self.autocomplete.request) {
+            self.build_completions(doc, ed.caret(), tab_id);
         }
-        if !self.ac.open {
+        if !self.autocomplete.open {
             return false;
         }
         // keep the prefix in sync; close on a context change
@@ -373,18 +395,15 @@ impl JustQueryApp {
         let line = caret.0.min(doc.line_count() - 1);
         let chars: Vec<char> = doc.get_line(line).chars().collect();
         let caret_col = caret.1.min(chars.len());
-        let mut ws = caret_col;
-        while ws > 0 && is_word(chars[ws - 1]) {
-            ws -= 1;
-        }
-        if (line, ws) != self.ac.start || ed.has_sel() {
-            self.ac.close();
+        let ws = word_start(&chars, caret_col);
+        if (line, ws) != self.autocomplete.start || ed.has_sel() {
+            self.autocomplete.close();
             return false;
         }
         let prefix: String = chars[ws..caret_col].iter().collect();
-        self.ac_refilter(&prefix);
-        if self.ac.items.is_empty() {
-            self.ac.close();
+        self.filter_completions(&prefix);
+        if self.autocomplete.items.is_empty() {
+            self.autocomplete.close();
             return false;
         }
         let (up, down, enter, tab, esc) = ctx.input_mut(|i| {
@@ -397,46 +416,43 @@ impl JustQueryApp {
             )
         });
         if up {
-            self.ac.sel = self.ac.sel.saturating_sub(1);
+            self.autocomplete.sel = self.autocomplete.sel.saturating_sub(1);
         }
         if down {
-            self.ac.sel = (self.ac.sel + 1).min(self.ac.items.len().saturating_sub(1));
+            self.autocomplete.sel =
+                (self.autocomplete.sel + 1).min(self.autocomplete.items.len().saturating_sub(1));
         }
         if esc {
-            self.ac.close();
+            self.autocomplete.close();
         }
-        if (enter || tab) && self.ac.sel < self.ac.items.len() {
-            let ins = self.ac.items[self.ac.sel].insert.clone();
-            let mut e = ws;
-            while e < chars.len() && is_word(chars[e]) {
-                e += 1;
-            }
-            ed.select_range(doc, (line, ws), (line, e));
-            ed.replace(doc, &ins);
-            self.ac.close();
+        if (enter || tab)
+            && let Some(item) = self.autocomplete.items.get(self.autocomplete.sel)
+        {
+            accept_completion(doc, ed, self.autocomplete.start, &item.insert);
+            self.autocomplete.close();
             return true;
         }
         false
     }
 
-    /// Re-filter `ac.all` by `prefix` (case-insensitive prefix match) into `ac.items`.
+    /// Re-filter `autocomplete.all` by `prefix` (case-insensitive prefix match) into `autocomplete.items`.
     /// If the prefix hasn't changed since the last call, `items` is already current (the popup
     /// repaints every frame; without this gate that would clone the whole filtered list per frame).
-    pub(crate) fn ac_refilter(&mut self, prefix: &str) {
-        if self.ac.last_prefix.as_deref() == Some(prefix) {
+    pub(crate) fn filter_completions(&mut self, prefix: &str) {
+        if self.autocomplete.last_prefix.as_deref() == Some(prefix) {
             return;
         }
         let p = prefix.to_lowercase();
-        self.ac.items = self
-            .ac
+        self.autocomplete.items = self
+            .autocomplete
             .all
             .iter()
             .filter(|it| it.insert.to_lowercase().starts_with(&p))
             .cloned()
             .collect();
-        self.ac.last_prefix = Some(prefix.to_owned());
-        if self.ac.sel >= self.ac.items.len() {
-            self.ac.sel = self.ac.items.len().saturating_sub(1);
+        self.autocomplete.last_prefix = Some(prefix.to_owned());
+        if self.autocomplete.sel >= self.autocomplete.items.len() {
+            self.autocomplete.sel = self.autocomplete.items.len().saturating_sub(1);
         }
     }
 }

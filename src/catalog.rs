@@ -5,6 +5,7 @@
 //! names travel as bound parameters (`$1`, `= ANY($1)`), never spliced into the SQL text.
 
 use crate::connections::err_chain;
+use crate::metadata::MetaCol;
 use postgres::types::ToSql;
 
 /// Run a catalog query with bound parameters and map every row through `f` — the common shape of
@@ -50,16 +51,19 @@ pub(crate) fn list_objects_in_schema(
     query_map(client, sql, &[&schema], |r| (r.get(0), r.get(1)))
 }
 
-/// One column as returned by the catalog probes: `(name, type, nullable, default)`.
-pub(crate) type ColTuple = (String, String, bool, String);
 /// One object with its columns: `(type-folder label, name, columns)`.
-pub(crate) type ObjWithCols = (String, String, Vec<ColTuple>);
+pub(crate) type ObjWithCols = (String, String, Vec<MetaCol>);
 
-/// Parse one `name / format_type / attnotnull / default` row into a [`ColTuple`], reading from
+/// Parse one `name / format_type / attnotnull / default` row into a [`MetaCol`], reading from
 /// column `base` on (shared by [`scan_schema`] and [`object_columns`]).
-fn col_tuple(r: &postgres::Row, base: usize) -> ColTuple {
-    let notnull: bool = r.get(base + 2);
-    (r.get(base), r.get(base + 1), !notnull, r.get(base + 3))
+fn meta_col(r: &postgres::Row, base: usize) -> MetaCol {
+    let not_null: bool = r.get(base + 2);
+    MetaCol {
+        name: r.get(base),
+        ty: r.get(base + 1),
+        nullable: !not_null,
+        default: r.get(base + 3),
+    }
 }
 
 /// The attribute columns every column probe selects (name, type, NOT NULL flag, default text),
@@ -129,7 +133,7 @@ pub(crate) fn count_meta_rows(
 }
 
 /// One schema's full object set as `(type-folder label, name, columns)`. Relations carry their
-/// columns `(name, type, nullable, default)`; sequences and functions carry an empty column list.
+/// columns; sequences and functions carry an empty column list.
 /// Functions list every overload with its signature `name(argtypes)`. This is the heavy per-schema
 /// pull the collector runs only for schemas whose fingerprint diverged.
 pub(crate) fn scan_schema(
@@ -147,10 +151,10 @@ pub(crate) fn scan_schema(
          WHERE n.nspname::text = $1 AND c.relkind IN ('r','p','v','m','f') \
          ORDER BY c.relname, a.attnum"
     );
-    let mut cols: std::collections::HashMap<String, Vec<ColTuple>> =
+    let mut cols: std::collections::HashMap<String, Vec<MetaCol>> =
         std::collections::HashMap::new();
     for (rel, col) in query_map(client, &cols_sql, &[&schema], |r| {
-        (r.get::<_, String>(0), col_tuple(r, 1))
+        (r.get::<_, String>(0), meta_col(r, 1))
     })? {
         cols.entry(rel).or_default().push(col);
     }
@@ -164,13 +168,13 @@ pub(crate) fn scan_schema(
         .collect())
 }
 
-/// A relation's columns as `(name, type, nullable, default)`. `Ok(None)` = the relation does not
-/// exist (deleted). Client-taking so the details actor reuses its persistent connection.
+/// A relation's columns. `Ok(None)` = the relation does not exist (deleted). Client-taking so
+/// the details actor reuses its persistent connection.
 pub(crate) fn object_columns(
     client: &mut postgres::Client,
     schema: &str,
     name: &str,
-) -> Result<Option<Vec<ColTuple>>, String> {
+) -> Result<Option<Vec<MetaCol>>, String> {
     let oid_sql = "SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
          WHERE n.nspname::text = $1 AND c.relname::text = $2";
     let oids: Vec<postgres::types::Oid> =
@@ -184,5 +188,5 @@ pub(crate) fn object_columns(
          WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped \
          ORDER BY a.attnum"
     );
-    Ok(Some(query_map(client, &sql, &[oid], |r| col_tuple(r, 0))?))
+    Ok(Some(query_map(client, &sql, &[oid], |r| meta_col(r, 0))?))
 }

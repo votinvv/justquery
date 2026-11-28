@@ -37,10 +37,10 @@ Frame and screen:
 
 | Module | Responsibility |
 |--------|-----------------|
-| `main.rs` | The `JustQueryApp` and `Tab` state, startup, the `update` loop and frame guard, shortcuts, tab operations, the editor host, modals, dispatch by tab kind |
+| `main.rs` | The `JustQueryApp` and `Tab` state, startup, the `update` loop and frame guard, the exit cleanup (`on_exit`), shortcuts, tab operations (`push_tab` / `select_tab` / `close_tab`), the editor host, modals, dispatch by tab kind |
 | `run.rs` | The query run model, UI side: launching / queuing a run, the worker message loop (`poll_exec`), fetch verbs, the idle timeout, Stop and its escalation, the per-tab run status |
 | `toolbar.rs` | The main icon toolbar: file actions, the three manager toggles, the per-tab verb group (Execute + run menu, Stop, Refact, Inspect) |
-| `result_panel.rs` | The bottom result panel: sheet strip, fetch toolbar, grid / probe body, cell and row selection |
+| `result_panel.rs` | The bottom result panel: sheet strip, fetch toolbar, grid / Find body, cell and row selection |
 | `chrome.rs` | The editor tab bar, the status bar and its chips, the dock / island margins |
 | `titlebar.rs` | The caption bar: logo, the icon toolbar (pulled up when the text menus went away), the centered active tab's title, window buttons — one chrome row |
 | `winchrome.rs` | Custom window chrome: drag-to-move, border, resize grips, caption buttons (OS decorations are disabled) |
@@ -84,7 +84,7 @@ Connections and catalog:
 | `connections.rs` | Saved connections (`connections.json`, written atomically; DPAPI passwords), live connect, statement splitting, the two run workers — `run_statements_worker` (one session: buffered + lazy COPY-streamed fetch, batch aborts at the first error/cancel) and `run_statements_multisession` (one fresh session per statement, every grid fetchable) — query cancellation |
 | `sqlentity.rs` | `key_entity(sql)` — the query's key entity (table after `FROM` / DML-DDL target / verb) used as the result-tab label; and the crate's ONE set of SQL lexing rules (`skip_opaque` / `skip_quoted`: comments incl. nested, `'…'` / `E'…'` strings, `"…"` identifiers, `$tag$` bodies), shared with the statement splitter |
 | `connections_ui.rs` | The Connection Manager (dock), the connection-settings tab, connect / disconnect / connection-lost orchestration |
-| `control.rs` | The control connection's own thread: a liveness ping every 15 s (`ControlMsg::Lost` → the red identity chip) and the `pg_terminate_backend` kill switch |
+| `control.rs` | The control connection's own thread: a liveness ping every 15 s (`ControlMsg::Lost` → the red identity chip), the `pg_terminate_backend` kill switch, and the acknowledged `shutdown` the exit waits on |
 | `crypt.rs` | DPAPI password encryption (crypt32 FFI), `crypt::to_hex` |
 | `catalog.rs` | System-catalog introspection: schema/object lists, change fingerprints, budget, column fetch — catalog names travel as bound parameters |
 
@@ -95,7 +95,7 @@ Metadata:
 | `metadata.rs` | The Metadata Manager: the shared `SharedStore`, the tree, the object tab |
 | `meta_collector.rs` | The background SCANER thread: incremental fingerprint-diff into `SharedStore` |
 | `meta_details.rs` | On-demand fetch of an object's columns (its own connection) |
-| `meta_manager_modal.rs` | The Scan tab (collector settings + log); the status-bar `scan` chip's colour helper |
+| `scan_tab.rs` | The Scan tab (the scanner's staged settings — `ScanDraft` — + its log); the `scan_state` shown there and on the status-bar `scan` chip |
 | `settings.rs` | App preferences (`settings.json`): the sectioned model, load / legacy migration / save |
 | `settings_ui.rs` | The Settings Manager (dock) and the settings section tabs (draft, `*`, Save = apply) |
 | `about.rs` | The About tab (app identity, version, the releases link) + the status-bar version chip (there is no in-app update check) |
@@ -122,6 +122,15 @@ application icon (`winresource`).
 - **Start.** The window is created hidden and at once sized to the work area; show+maximize are
   sent after a short warm-up (stabilizing ppp and the font atlas) — with no visible "unfold" from
   a small window (`startup.rs`).
+- **Exit (`on_exit`).** Nothing of the app's may outlive it on the server: a backend only notices
+  a vanished client when it next talks to it, so a long statement would run on — and commit — after
+  the window is gone, and a session whose thread dies with the process never closes properly. The
+  exit therefore ends every working backend over the control connection
+  (`terminate_tab_backends(true)` — executing statements AND parked streams, whose worker threads
+  will not live to end them), resets every tab session (idle clients close gracefully), stops the
+  metadata workers, and then **waits** (at most `EXIT_GRACE`, 2 s) for the control thread to
+  deliver all of it and close (`ControlHandle::shutdown`, acknowledged). The live test
+  `live_exit_leaves_no_session_behind` proves no backend is left.
 
 ---
 
@@ -130,7 +139,7 @@ application icon (`winresource`).
 The tab kind is a single flat enum:
 
 ```
-enum TabKind { Sql, Connection(_), Meta(_), About, Scan }
+enum TabKind { Sql, Connection(_), Meta(_), About, Scan, Settings(_) }
 ```
 
 - `Connection` / `Meta` carry a payload; the accessors `Tab::conn()/conn_mut()/
@@ -143,7 +152,10 @@ enum TabKind { Sql, Connection(_), Meta(_), About, Scan }
   user / pid / since / ssl) renders below the form. The status-bar identity chip (`login@<connection
   name>`) opens it. The `Scan` tab is the metadata collector's settings + log, opened from the
   `scan` chip.
-- Service tabs (`About`, `Scan`) are singletons: reopening switches to the existing one.
+- Service tabs (`About`, `Scan`, one `Settings` tab per section) are singletons: reopening
+  switches to the existing one. Every opener is the same two steps — `select_tab(predicate)` (already
+  open? switch to it) else `push_tab(title, kind)`, THE one place a tab is created and its stable id
+  handed out.
 - Anything that outlives a frame names a tab by its stable `Tab::id`, never by its index (pending
   confirmations — `ConfirmAction::{CloseTab, FetchRest, ForceStop}` — resolve the index when acted
   on), since tabs close and reorder underneath.
@@ -154,14 +166,17 @@ enum TabKind { Sql, Connection(_), Meta(_), About, Scan }
   full strip width, so they don't stay stuck after a dock closes when the tabs would now fit.
 
 **The action toolbar is static.** The `editor_action_group` group always draws the same set
-`Refact · Inspect · Execute · Stop` straight into the main `icon_toolbar` (there is no
+`Execute ▾ · Stop · Refact · Inspect` straight into the main `icon_toolbar` (there is no
 separate band under the tabs). Only a button's liveness (active/dimmed) and its meaning depend on
 the tab kind, the toolbar never "jumps":
 
+- **Execute** = SQL (F8; green when armed) / Scan = Enable the collector (when stopped) / a
+  connection page = Connect. One guard (`run_blocked`, phrased as the tooltip's reason) decides
+  the liveness of both the button and the run menu's split arrow;
+- **Stop** (F7) — red while anything runs on the tab / Scan = Disable the collector (when
+  running) / the active connection's page = Disconnect;
 - **Refact** — a stub (future automatic SQL refactor, F9) → dimmed, tooltip;
-- **Inspect** = Connection → Test connection (F10); dimmed elsewhere (SQL Inspect is a stub);
-- **Execute** = SQL (F8; green when armed) / Scan = Enable the collector (when stopped);
-- **Stop** (F7) — red while anything runs on the tab / Scan = Disable the collector (when running).
+- **Inspect** = Connection → Test connection (F10); dimmed elsewhere (SQL Inspect is a stub).
 
 Each tab also feeds the shared **Save** / **Save As** slots by kind: Connection → save / export the
 connection, Scan → **Apply** the staged scan settings (Save).
@@ -174,7 +189,11 @@ keep their own subbars (New / Import / Delete, …).
 
 - **Representation.** A piece table over a memory-mapped source buffer + a line index. The text is
   **not** materialized as one string: reads are line-by-line/range-only. Large files open in the
-  background and are not loaded in full.
+  background and are not loaded in full. Sequential typing grows ONE piece (an insert right after
+  the piece that ends the add buffer extends it), so the piece count follows the number of edit
+  *runs*, not keystrokes. The add buffer is append-only (every insert — an undo / redo
+  re-inserting its text included — grows it), so it is **compacted** after a delete once it is
+  large (16 MB) and at least half dead: the live runs are packed in document order.
 - **Coordinates.** `Pos = (line, col)`, 0-based, `col` in code points; internal storage is UTF-8
   bytes.
 - **Encoding/EOL.** Detected on open (`encodings.rs`): the buffer is always UTF-8 (a non-UTF-8
@@ -317,11 +336,22 @@ keep their own subbars (New / Import / Delete, …).
 - **Control + sessions.** After Connect the first connection becomes the **control connection**,
   handed to its own thread (`control.rs`): it pings the server every 15 s — a failure reports
   `ControlMsg::Lost`, waking the UI, and `connection_lost` drops every session and the metadata
-  workers but keeps the identity, so the status-bar chip turns red and the active connection's page
-  shows the reason (`conn_lost`) until the user reconnects — and it runs the Force-stop
-  `pg_terminate_backend`. **Each tab opens its own session** (lazily on its first run, kept
-  thereafter): this preserves `SET`/temp tables/prepared statements between queries and lets tabs
-  run concurrently.
+  workers but keeps the identity and the Session block (`SessionInfo` — server / database / user /
+  pid / ssl / since, captured at connect), so the status-bar chip turns red and the active
+  connection's page shows which session was lost and why (`conn_lost`) until the user reconnects —
+  and it runs every `pg_terminate_backend`. **Each tab opens its own session** (lazily on its
+  first run, kept thereafter): this preserves `SET`/temp tables/prepared statements between
+  queries and lets tabs run concurrently.
+- **No session outlives its owner.** A CancelRequest is one unacknowledged packet — lost (a
+  pooler, a dropped packet) or ignored by a backend that isn't checking for interrupts, it leaves
+  the statement running with nobody left to stop it. So wherever a session is DISCARDED while a
+  statement may still be executing — `close_tab`, `disconnect_now`, a successful connect that
+  replaces the connection (`finish_main_connect`), the exit — the backend is **terminated** over
+  the control connection (`ControlHandle::terminate` / `terminate_tab_backends`), with the cancel
+  fired as well. A `terminate` queued right before the control handle drops is still delivered:
+  the thread runs every queued command before it sees the hang-up. Parked streams are abandoned
+  (`FetchCmd::Abandon`, §11). The live tests `live_closing_a_tab_ends_its_running_statement`
+  (with the cancel deliberately withheld) and `live_exit_leaves_no_session_behind` cover it.
 - **Execution / cancellation.** A Run goes to `run_statements_worker` on a background thread that
   owns the tab's session connection for the run; results stream (see §11), and the last row-returning
   statement is then served lazily. Stop sends a real PostgreSQL `CancelRequest`, **preserving the
@@ -345,6 +375,13 @@ keep their own subbars (New / Import / Delete, …).
   after 5 min idle** (no DB load). The budget is ~1,000,000 objects+attributes; exceeding it — or a
   failed scan (connect/catalog error) — **stops** the collector with the error until it is
   re-enabled (toolbar Execute); the reason is the last activity-log line.
+- **A scan never outlives its handle.** The scan runs with no statement timeout, so dropping the
+  `CollectorHandle` (disconnect / reconnect) does more than raise the stop flag checked between
+  steps: it fires the scan session's cancel token (published while that session is open), which
+  interrupts the catalog query in flight and lets the session close at once.
+- **A schema that fails to re-pull keeps its data.** Only schemas whose pull succeeded are
+  replaced in the store and get their new fingerprint recorded; a failed one keeps its rows and
+  its old fingerprint, so the next scan tries it again (the log line says so).
 - **On-demand fetch.** `meta_details.rs` pulls an object's columns on its own connection when a
   metadata tab opens.
 - **UI.** A virtualized dock tree (type folders → objects; `ScrollArea::show_rows`, so only the
@@ -374,7 +411,7 @@ keep their own subbars (New / Import / Delete, …).
 
 ## 11. The result panel
 
-- **One bottom panel** per tab: `Tab.panel: Vec<ResultTab>` (`Data(ResultSet)` | `Probe`), the
+- **One bottom panel** per tab: `Tab.panel: Vec<ResultTab>` (`Data(ResultSet)` | `Find`), the
   active one is `panel_active`.
 - **Filling.** SQL Run **clears and fills** the panel with sheets (one per statement — a grid or a
   one-row status sheet whose Line links back to the statement — streamed as they become ready). A
@@ -515,12 +552,12 @@ keep their own subbars (New / Import / Delete, …).
   (`load_elapsed`, kept cumulative, **minus the previous Data sheet's** so it isn't a sum across
   statements) plus the incremental fetches accrued on it (`ResultSet.fetch_elapsed` + the live
   `Tab.fetch_start`). Each tab keeps its own time; fetching more into one grows only its value.
-  `Tab.run_timing` gates the editor + result spinners to the **initial** run (an incremental fetch re-sets
-  `running` but not `run_timing`, so the result tab animates its growing row count instead of spinning;
+  `Tab.executing` gates the editor + result spinners to the **initial** run (an incremental fetch re-sets
+  `running` but not `executing`, so the result tab animates its growing row count instead of spinning;
   a Refresh sets the sheet's `fetching` so its spinner restarts).
   `App::result_strip` emits **one spinner placeholder per not-yet-produced statement**
   (`data_sheets < Tab.run_stmt_count`) so each tab of a slow multi-statement run appears in turn. A
-  user **Stop** during execution (`run_timing`) cancels the query → a **red `Query cancelled`** error;
+  user **Stop** during execution (`executing`) cancels the query → a **red `Query cancelled`** error;
   `begin_copy` returns `CopyStart::Failed` on a cancelled/failed COPY and the worker **shows the error
   instead of re-running** the statement on the buffered path (which would restart a slow query). During
   an incremental fetch the same button **pauses** instead, keeping the partial result green. The worker's
@@ -576,15 +613,19 @@ single exe.
 - **Dispatch by `TabKind`** + the static action toolbar (§4): behaviour branches on the kind
   predicates, but the screen layout never "jumps" by kind.
 - **Correct tab closing.** Closing cancels the associated background work (threads, mmap, temp
-  files) — with no zombie threads or leaks (see `REQUIREMENTS` NFR-REL-3).
+  files) and ends the tab's server-side work (§8, "No session outlives its owner") — with no
+  zombie threads, leaks or orphaned statements (see `REQUIREMENTS` NFR-REL-3 / NFR-REL-8).
+- **Naming.** One convention for the whole crate — see `AGENTS.md`, rule 7.
 
 ---
 
 ## 15. Building
 
-- The **MSVC** toolchain (`stable-x86_64-pc-windows-msvc`, Rust 1.88+: the crate is edition 2024 —
-  let-chains, `unsafe extern` blocks) + VS 2022 Build Tools (the linker). `rustfmt.toml` keeps the
-  2021 formatting style.
+- The **MSVC** toolchain (`stable-x86_64-pc-windows-msvc`, Rust 1.95+: the crate is edition 2024 —
+  let-chains, `unsafe extern` blocks — and egui 0.37 requires that compiler; `rust-version` in
+  `Cargo.toml` states it, which also lets the MSRV-aware resolver pick the newest compatible
+  dependency versions) + VS 2022 Build Tools (the linker). `rustfmt.toml` keeps the 2021
+  formatting style; the tree is kept `cargo fmt`- and `cargo clippy`-clean.
 - Release profile: `opt-level = 3`, thin LTO, one codegen unit; the MSVC CRT is linked statically
   (`.cargo/config.toml`) so the exe runs on a bare Windows install.
 - `cargo build --release` → `target\release\justquery.exe`; `cargo test --release` — logic +
@@ -592,6 +633,17 @@ single exe.
 - A single self-contained exe: the fonts (JetBrains Mono regular/bold) and the icons are embedded
   via `include_bytes!`; `build.rs` embeds the application icon (`winresource`).
 - Dependencies are minimal — see `REQUIREMENTS` NFR-TECH-9.
+
+---
+
+## 16. Background workers wake the UI
+
+The metadata collector and the details worker are handed the `egui::Context` when they are
+started (`App::egui_ctx`, captured on the first frame; `None` in tests). Every message they send
+is followed by `request_repaint()`, so the UI never polls at 10 Hz while a scan runs or a tab
+loads — it sleeps until the worker has something to show. Dropping the `CollectorHandle` also
+raises a stop flag the scan checks between its steps and cancels the catalog query in flight
+(§9), so a disconnect mid-scan leaves no orphan scan running into a store nobody reads.
 
 ---
 
@@ -605,11 +657,3 @@ single exe.
 | `serde` / `serde_json` | The connection store and `settings.json` |
 | `winresource` (build) | The application icon in the exe |
 
-## 13. Background workers wake the UI
-
-The metadata collector and the details worker are handed the `egui::Context` when they are
-started (`App::egui_ctx`, captured on the first frame; `None` in tests). Every message they send
-is followed by `request_repaint()`, so the UI never polls at 10 Hz while a scan runs or a tab
-loads — it sleeps until the worker has something to show. Dropping the `CollectorHandle` also
-raises a stop flag the scan checks between schemas, so a disconnect mid-scan leaves no orphan
-scan running into a store nobody reads.

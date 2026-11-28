@@ -555,12 +555,9 @@ pub(crate) struct EditorCtx<'a> {
 }
 
 /// What the application gets back from an editor frame.
-#[allow(dead_code)] // part of the API: this build does not read all fields
 pub(crate) struct EditorOut {
     /// The buffer changed in this frame.
     pub edited: bool,
-    /// First changed line (for invalidating per-project caches).
-    pub changed_from: Option<usize>,
     /// Caret position (0-based) — for the status bar.
     pub caret: Pos,
     /// Operation error (e.g. copying a range larger than the limit) — to a modal.
@@ -646,8 +643,7 @@ pub(crate) fn code_editor(ui: &mut egui::Ui, sheet: Rect, cx: EditorCtx) -> Edit
         );
     }
     // invalidate caches from the first changed line (edit/paste/undo/redo)
-    let changed_from = doc.take_change_start();
-    if let Some(start) = changed_from {
+    if let Some(start) = doc.take_change_start() {
         lex.invalidate_from(start);
         search_hl.clear(); // match positions are stale
     }
@@ -1014,7 +1010,6 @@ pub(crate) fn code_editor(ui: &mut egui::Ui, sheet: Rect, cx: EditorCtx) -> Edit
 
     EditorOut {
         edited,
-        changed_from,
         caret: ed.caret,
         error,
         origin: egui::pos2(ox, (top64 - sy) as f32),

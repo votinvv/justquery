@@ -15,16 +15,14 @@
 //!   * commands via [`CollectorCmd`], updates via [`CollectorMsg`].
 
 use crate::catalog::{count_meta_rows, list_schemas, scan_schema, schema_fingerprints};
-use crate::connections::{connect_session_with_timeout, ConnParams};
+use crate::connections::{connect_session_with_timeout, spawn_cancel, ConnParams};
 use crate::dialog::now_hms;
-use crate::metadata::{
-    CollectorSettings, CollectorStatus, LogLine, MetaCol, MetaObjRow, SharedStore,
-};
+use crate::metadata::{CollectorSettings, CollectorStatus, LogLine, MetaObjRow, SharedStore};
 use eframe::egui;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Commands the app sends to the collector.
@@ -46,11 +44,17 @@ pub(crate) enum CollectorMsg {
     Log(LogLine),
 }
 
+/// The cancel token of the scan session currently open, if any. The handle fires it on drop so a
+/// disconnect interrupts a long catalog query instead of leaving that session working on the
+/// server until the query ends by itself (the scan runs with no statement timeout).
+type ScanCancel = Arc<Mutex<Option<postgres::CancelToken>>>;
+
 /// App-side handle to the collector worker. Dropping it shuts the worker down.
 pub(crate) struct CollectorHandle {
     cmd: Sender<CollectorCmd>,
     pub rx: Receiver<CollectorMsg>,
-    stop: Arc<AtomicBool>, // raised on drop: a scan in progress stops at its next schema
+    stop: Arc<AtomicBool>, // raised on drop: a scan in progress stops at its next step
+    scan_cancel: ScanCancel,
 }
 
 impl CollectorHandle {
@@ -85,6 +89,15 @@ impl Drop for CollectorHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         let _ = self.cmd.send(CollectorCmd::Shutdown);
+        // a scan in flight: interrupt its current catalog query, so the session closes now
+        let in_flight = self
+            .scan_cancel
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(token) = in_flight {
+            spawn_cancel(token);
+        }
     }
 }
 
@@ -93,7 +106,8 @@ impl Drop for CollectorHandle {
 struct Out {
     tx: Sender<CollectorMsg>,
     wake: Option<egui::Context>,
-    stop: Arc<AtomicBool>, // the handle was dropped — abandon the scan at the next schema
+    stop: Arc<AtomicBool>, // the handle was dropped — abandon the scan at its next step
+    scan_cancel: ScanCancel,
 }
 
 impl Out {
@@ -102,6 +116,42 @@ impl Out {
             && let Some(ctx) = &self.wake
         {
             ctx.request_repaint();
+        }
+    }
+
+    /// Report a new status together with its activity-log line (the log carries the reason the
+    /// status text points at).
+    fn report(&self, status: CollectorStatus, text: String) {
+        self.send(CollectorMsg::Status(status));
+        self.send(CollectorMsg::Log(LogLine {
+            time: now_hms(),
+            text,
+        }));
+    }
+
+    /// The handle was dropped (disconnect / reconnect): nobody reads this scan anymore.
+    fn abandoned(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    /// Publish `client`'s cancel token for the lifetime of the returned guard (= the scan
+    /// session), so the handle's drop can interrupt the query in flight.
+    fn arm_cancel(&self, client: &postgres::Client) -> ScanCancelGuard<'_> {
+        if let Ok(mut slot) = self.scan_cancel.lock() {
+            *slot = Some(client.cancel_token());
+        }
+        ScanCancelGuard(&self.scan_cancel)
+    }
+}
+
+/// Withdraws the published cancel token when the scan session ends — a token outliving its
+/// session could only ever cancel nothing.
+struct ScanCancelGuard<'a>(&'a ScanCancel);
+
+impl Drop for ScanCancelGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = None;
         }
     }
 }
@@ -117,16 +167,27 @@ pub(crate) fn start(
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<CollectorCmd>();
     let (msg_tx, msg_rx) = std::sync::mpsc::channel::<CollectorMsg>();
     let stop = Arc::new(AtomicBool::new(false));
-    let out = Out {
-        tx: msg_tx,
-        wake,
-        stop: Arc::clone(&stop),
+    let scan_cancel = ScanCancel::default();
+    let worker = Worker {
+        params,
+        settings,
+        shared,
+        out: Out {
+            tx: msg_tx,
+            wake,
+            stop: Arc::clone(&stop),
+            scan_cancel: Arc::clone(&scan_cancel),
+        },
+        fingerprints: HashMap::new(),
+        last_objects: 0,
+        last_bytes: 0,
     };
-    std::thread::spawn(move || run(params, settings, shared, cmd_rx, out));
+    std::thread::spawn(move || worker.run(cmd_rx));
     CollectorHandle {
         cmd: cmd_tx,
         rx: msg_rx,
         stop,
+        scan_cancel,
     }
 }
 
@@ -136,348 +197,364 @@ enum Outcome {
     Stopped, // scan failed or the catalog is over budget — park until the user resumes
 }
 
-/// The collector thread body. Keeps mutable `settings`, a `stopped` flag (= `!enabled` at start),
-/// the last per-schema `fingerprints` and the `last_scan` time. While stopped it blocks on
-/// `recv()`. While active it scans at most once per `interval` (the cooldown between scans) and only
-/// sleeps after `idle` seconds with no activity; activity pings keep it awake but never shortcut the
-/// cooldown. All sends use `let _ =` — if the app dropped the handle the thread simply exits.
-fn run(
+/// What one scan session pulled off the server.
+enum Pull {
+    /// The catalog read went through (possibly with nothing changed).
+    Fresh(Pulled),
+    /// The monitored catalog holds this many objects + attributes — more than the budget.
+    OverBudget(usize),
+    /// The handle was dropped mid-scan: nobody is listening, nothing to store.
+    Abandoned,
+}
+
+struct Pulled {
+    /// Every schema on the server (the Scan tab's picker lists them all).
+    all_schemas: Vec<String>,
+    /// The schemas this scan covers: the configured set intersected with reality, or all.
+    monitored: Vec<String>,
+    /// The server's current fingerprint per monitored schema.
+    fingerprints: HashMap<String, String>,
+    /// The schemas whose fingerprint moved AND whose re-pull succeeded, with their objects.
+    fresh: Vec<(String, Vec<MetaObjRow>)>,
+    /// The schemas whose fingerprint moved but whose re-pull failed — they keep their stored
+    /// rows and their old fingerprint, so the next scan tries them again.
+    failed: Vec<String>,
+}
+
+/// The collector thread's state: the connection parameters and live `settings`, the store it
+/// fills, and what the previous scan left behind (per-schema `fingerprints`, the figures for the
+/// log line).
+struct Worker {
     params: ConnParams,
-    mut settings: CollectorSettings,
+    settings: CollectorSettings,
     shared: Arc<SharedStore>,
-    cmd_rx: Receiver<CollectorCmd>,
     out: Out,
-) {
-    let mut stopped = !settings.enabled;
-    let mut asleep = false; // idle sleep (reported separately from `stopped`)
-    let mut last_objects: usize = 0;
-    let mut fingerprints: HashMap<String, String> = HashMap::new();
-    let mut last_activity = Instant::now(); // a connect counts as activity → first scan runs
-    let mut last_scan: Option<Instant> = None; // None = a scan is due now (first run / after Resume)
-    if stopped {
-        out.send(CollectorMsg::Status(CollectorStatus {
-            stopped: true,
-            ..Default::default()
-        }));
-        // the status text points at the log for the stop reason — so the log must carry one
-        out.send(CollectorMsg::Log(LogLine {
-            time: now_hms(),
-            text: "stopped: scanning is disabled for this connection".to_owned(),
-        }));
-    }
-    loop {
+    fingerprints: HashMap<String, String>,
+    last_objects: usize,
+    last_bytes: usize,
+}
+
+impl Worker {
+    /// The thread body. While stopped (`!enabled` at start, a failed scan, a manual Pause) it
+    /// blocks on the command channel. While active it scans at most once per `interval` (the
+    /// cooldown between scans) and only sleeps after `idle` seconds with no activity; activity
+    /// pings keep it awake but never shortcut the cooldown. The thread exits on `Shutdown` or
+    /// when the app dropped the handle.
+    fn run(mut self, cmd_rx: Receiver<CollectorCmd>) {
+        let mut stopped = !self.settings.enabled;
+        let mut asleep = false; // idle sleep (reported separately from `stopped`)
+        let mut last_activity = Instant::now(); // a connect counts as activity → first scan runs
+        let mut last_scan: Option<Instant> = None; // None = a scan is due now (first run)
         if stopped {
-            // stopped: block until the app tells us what to do next
-            match cmd_rx.recv() {
-                Ok(CollectorCmd::Shutdown) | Err(_) => return,
-                Ok(CollectorCmd::Resume) => {
-                    last_activity = Instant::now();
-                    last_scan = Some(Instant::now());
-                    // stay stopped if the resumed scan fails or is still over budget
-                    stopped = matches!(
-                        scan(
-                            &params,
-                            &settings,
-                            &shared,
-                            &mut fingerprints,
-                            &out,
-                            &mut last_objects
-                        ),
-                        Outcome::Stopped
-                    );
-                }
-                Ok(CollectorCmd::SetSchemas(o)) => settings.schemas = o,
-                Ok(CollectorCmd::SetBudget(b)) => settings.budget = b,
-                Ok(CollectorCmd::SetInterval(i)) => settings.interval = i,
-                Ok(CollectorCmd::SetIdle(i)) => settings.idle = i,
-                // Pause (already stopped) / Activity → nothing while stopped
-                Ok(_) => {}
-            }
-            continue;
+            // the status text points at the log for the stop reason — so the log must carry one
+            self.out.report(
+                CollectorStatus {
+                    stopped: true,
+                    ..Default::default()
+                },
+                "stopped: scanning is disabled for this connection".to_owned(),
+            );
         }
-        // active window = the user has been active within the last `idle` seconds. Inside it we scan
-        // at most once per `interval` (the 30s "cooldown" between scans); activity pings only keep the
-        // window open, they do NOT trigger an early scan. Past the window we sleep (no DB churn).
-        let active_window = last_activity.elapsed() < Duration::from_secs(settings.idle.max(30));
-        let scan_due =
-            last_scan.is_none_or(|t| t.elapsed() >= Duration::from_secs(settings.interval.max(5)));
-        if active_window {
-            asleep = false;
-            if scan_due {
-                match scan(
-                    &params,
-                    &settings,
-                    &shared,
-                    &mut fingerprints,
-                    &out,
-                    &mut last_objects,
-                ) {
-                    Outcome::Stopped => {
-                        // scan failed / catalog too big → stop and wait for a manual Resume (no DB
-                        // churn meanwhile); the reason is already the last activity-log line
+        loop {
+            if stopped {
+                // stopped: block until the app tells us what to do next
+                match cmd_rx.recv() {
+                    Ok(CollectorCmd::Shutdown) | Err(_) => return,
+                    Ok(CollectorCmd::Resume) => {
+                        last_activity = Instant::now();
+                        last_scan = Some(Instant::now());
+                        // stay stopped if the resumed scan fails or is still over budget
+                        stopped = matches!(self.scan(), Outcome::Stopped);
+                    }
+                    // a setting applies at once; Pause (already stopped) / Activity do nothing
+                    Ok(cmd) => self.apply_setting(cmd),
+                }
+                continue;
+            }
+            // active window = the user has been active within the last `idle` seconds. Inside it
+            // we scan at most once per `interval` (the "cooldown" between scans); activity pings
+            // only keep the window open, they do NOT trigger an early scan. Past the window we
+            // sleep (no DB churn).
+            let interval = Duration::from_secs(self.settings.interval.max(5));
+            let active_window =
+                last_activity.elapsed() < Duration::from_secs(self.settings.idle.max(30));
+            if active_window {
+                asleep = false;
+                if last_scan.is_none_or(|t| t.elapsed() >= interval) {
+                    if let Outcome::Stopped = self.scan() {
+                        // scan failed / catalog too big → stop and wait for a manual Resume (no
+                        // DB churn meanwhile); the reason is already the last activity-log line
                         stopped = true;
                         continue;
                     }
-                    // break starts from scan end → next scan is `interval` seconds later
-                    Outcome::Done => last_scan = Some(Instant::now()),
+                    // the break starts from the scan's end → the next one is `interval` later
+                    last_scan = Some(Instant::now());
                 }
+            } else if !asleep {
+                // just went idle → report the sleep once (drives the chip), then wait for a ping
+                asleep = true;
+                self.out.report(
+                    CollectorStatus {
+                        asleep: true,
+                        ..Default::default()
+                    },
+                    "asleep: no user activity; scans resume on activity".to_owned(),
+                );
             }
-        } else if !asleep {
-            // just went idle → report the sleep once (drives the yellow chip), then wait for a ping
-            asleep = true;
-            out.send(CollectorMsg::Status(CollectorStatus {
-                asleep: true,
-                ..Default::default()
-            }));
-            out.send(CollectorMsg::Log(LogLine {
-                time: now_hms(),
-                text: "asleep: no user activity; scans resume on activity".to_owned(),
-            }));
-        }
-        match cmd_rx.recv_timeout(Duration::from_secs(settings.interval.max(5))) {
-            Ok(CollectorCmd::Shutdown) => return,
-            Ok(cmd) => {
-                last_activity = Instant::now(); // any command means the user is interacting
-                match cmd {
-                    CollectorCmd::Pause => {
+            match cmd_rx.recv_timeout(interval) {
+                Ok(CollectorCmd::Shutdown) | Err(RecvTimeoutError::Disconnected) => return,
+                Ok(cmd) => {
+                    last_activity = Instant::now(); // any command means the user is interacting
+                    if let CollectorCmd::Pause = cmd {
                         stopped = true;
-                        out.send(CollectorMsg::Status(CollectorStatus {
-                            stopped: true,
-                            ..Default::default()
-                        }));
-                        out.send(CollectorMsg::Log(LogLine {
-                            time: now_hms(),
-                            text: "stopped: disabled manually".to_owned(),
-                        }));
+                        self.out.report(
+                            CollectorStatus {
+                                stopped: true,
+                                ..Default::default()
+                            },
+                            "stopped: disabled manually".to_owned(),
+                        );
+                    } else {
+                        // Resume / Activity just keep the window open (activity reset above)
+                        self.apply_setting(cmd);
                     }
-                    CollectorCmd::SetSchemas(o) => settings.schemas = o,
-                    CollectorCmd::SetBudget(b) => settings.budget = b,
-                    CollectorCmd::SetInterval(i) => settings.interval = i,
-                    CollectorCmd::SetIdle(i) => settings.idle = i,
-                    // Resume / Activity → just keep the window open (activity reset above)
-                    _ => {}
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
+    /// Fold a settings command into the live settings; every other command is a no-op here.
+    fn apply_setting(&mut self, cmd: CollectorCmd) {
+        match cmd {
+            CollectorCmd::SetSchemas(schemas) => self.settings.schemas = schemas,
+            CollectorCmd::SetBudget(budget) => self.settings.budget = budget,
+            CollectorCmd::SetInterval(secs) => self.settings.interval = secs,
+            CollectorCmd::SetIdle(secs) => self.settings.idle = secs,
+            CollectorCmd::Pause
+            | CollectorCmd::Resume
+            | CollectorCmd::Activity
+            | CollectorCmd::Shutdown => {}
+        }
+    }
+
+    /// Run one incremental scan: read the catalog on a fresh session ([`Self::pull_catalog`]),
+    /// then swap the re-pulled schemas into the shared store and report. Never panics: a
+    /// connect/query error parks the scanner ([`Outcome::Stopped`]) with the error on the status
+    /// and the reason as the last activity-log line; the user resumes via the toolbar Enable
+    /// scan, which rescans immediately.
+    fn scan(&mut self) -> Outcome {
+        let started = Instant::now();
+        let pulled = match self.pull_catalog() {
+            Ok(Pull::Fresh(pulled)) => pulled,
+            // the app dropped the handle (disconnect): no orphan scan, nothing to report to
+            Ok(Pull::Abandoned) => return Outcome::Done,
+            // a cancel landing on a dropped handle's scan surfaces as a query error — same thing
+            Err(_) if self.out.abandoned() => return Outcome::Done,
+            Ok(Pull::OverBudget(total)) => {
+                let budget = self.settings.budget;
+                self.out.report(
+                    CollectorStatus {
+                        stopped: true,
+                        last_error: Some(format!(
+                            "catalog too large: {total} objects+attributes > budget {budget}"
+                        )),
+                        ..Default::default()
+                    },
+                    format!(
+                        "stopped: {total} objects+attributes exceeds budget {budget} — adjust \
+                         the budget or the monitored schemas, then Enable scan"
+                    ),
+                );
+                return Outcome::Stopped;
+            }
+            Err(e) => {
+                self.out.report(
+                    CollectorStatus {
+                        stopped: true,
+                        last_error: Some(e.clone()),
+                        ..Default::default()
+                    },
+                    format!("stopped: scan failed: {e}"),
+                );
+                return Outcome::Stopped;
+            }
+        };
+        let Pulled {
+            all_schemas,
+            monitored,
+            fingerprints,
+            fresh,
+            failed,
+        } = pulled;
+        let rescanned: Vec<String> = fresh.iter().map(|(schema, _)| schema.clone()).collect();
+
+        // --- swap the re-pulled schemas into the shared store under the write lock ---
+        // `None` = the lock is poisoned (a reader panicked): skip the write, don't crash
+        let written = self.shared.store.write().ok().map(|mut store| {
+            let monitored_set: HashSet<&String> = monitored.iter().collect();
+            let replaced: HashSet<&String> = rescanned.iter().collect();
+            let schemas_changed = store.schemas != all_schemas;
+            store.schemas = all_schemas;
+            // drop rows of unmonitored / dropped schemas and of the schemas being replaced
+            let before = store.objects.len();
+            store
+                .objects
+                .retain(|o| monitored_set.contains(&o.schema) && !replaced.contains(&o.schema));
+            let removed = before - store.objects.len();
+            let mut added = 0usize;
+            for (_, rows) in fresh {
+                added += rows.len();
+                store.objects.extend(rows);
+            }
+            // bump the generation (drives the "new data" marker) ONLY on a real change — not
+            // every cooldown — so an unchanged catalog doesn't flag the tree as stale
+            let changed = schemas_changed || removed > 0 || added > 0;
+            if changed {
+                // under the lock → readers stay consistent
+                self.shared.generation.fetch_add(1, Ordering::SeqCst);
+            }
+            (store.objects.len(), changed)
+        });
+        if let Some((count, changed)) = written {
+            self.last_objects = count;
+            if changed {
+                // sized under the READ lock: the UI reads the store every frame, and walking a
+                // million rows must not hold it out
+                if let Ok(store) = self.shared.store.read() {
+                    self.last_bytes = estimated_bytes(&store.objects);
                 }
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
+            // remember the new fingerprints (rebuilt → also forgets unmonitored schemas) — only
+            // now that the store really holds the data. A schema whose re-pull failed keeps its
+            // old fingerprint (or none), so the next scan still sees it as changed.
+            let previous = std::mem::take(&mut self.fingerprints);
+            self.fingerprints = monitored
+                .iter()
+                .filter_map(|schema| {
+                    let fingerprint = if failed.contains(schema) {
+                        previous.get(schema).cloned()?
+                    } else {
+                        fingerprints.get(schema).cloned().unwrap_or_default()
+                    };
+                    Some((schema.clone(), fingerprint))
+                })
+                .collect();
         }
+
+        // back to the plain active status (clears a previous asleep / stopped), with one
+        // heartbeat line per scan (≈ once per cooldown): a changed-schema summary, or a terse
+        // "no changes" so the log visibly confirms the scanner is alive on its interval
+        let (count, size) = (self.last_objects, fmt_size(self.last_bytes));
+        let ms = started.elapsed().as_millis();
+        let mut text = if rescanned.is_empty() {
+            format!("scan: no changes ({count} objects, ~{size}) in {ms} ms")
+        } else {
+            format!(
+                "scan: rescanned {} schema(s) [{}]; {count} objects, ~{size} in {ms} ms",
+                rescanned.len(),
+                rescanned.join(", ")
+            )
+        };
+        if !failed.is_empty() {
+            text.push_str(&format!(
+                "; {} schema(s) failed, will retry [{}]",
+                failed.len(),
+                failed.join(", ")
+            ));
+        }
+        self.out.report(CollectorStatus::default(), text);
+        Outcome::Done
     }
-}
 
-/// Run one incremental scan: cheap budget guard, then a per-schema fingerprint diff that re-pulls
-/// only diverged schemas (objects + columns) and swaps them into `shared` under the write lock.
-/// Emits `Status` + `Log`. Never panics: a connect/query error reports via [`fail`] and returns
-/// [`Outcome::Stopped`] — the run loop parks until the user resumes (toolbar Enable scan).
-fn scan(
-    params: &ConnParams,
-    settings: &CollectorSettings,
-    shared: &Arc<SharedStore>,
-    fingerprints: &mut HashMap<String, String>,
-    out: &Out,
-    last_objects: &mut usize,
-) -> Outcome {
-    let started = Instant::now();
+    /// The catalog half of a scan, on its own short-lived session (closed when this returns —
+    /// we never hold an idle connection between scans): the cheap budget guard, the per-schema
+    /// fingerprint diff, then the full object + column pull of each schema that moved. `Err` is
+    /// a connect / catalog failure of the scan as a whole.
+    fn pull_catalog(&self) -> Result<Pull, String> {
+        // a full catalog scan must not be cut off mid-read: no statement timeout (0)
+        let mut client = connect_session_with_timeout(&self.params, 0)?;
+        let _cancel_on_drop = self.out.arm_cancel(&client);
 
-    // fresh session per scan — we never hold an idle connection between scans; a full catalog scan
-    // must not be cut off mid-read, so the statement timeout is disabled (0 = unlimited)
-    let mut client = match connect_session_with_timeout(params, 0) {
-        Ok(c) => c,
-        Err(e) => {
-            fail(out, e);
-            return Outcome::Stopped;
+        let all_schemas = list_schemas(&mut client)?;
+        let monitored: Vec<String> = match &self.settings.schemas {
+            Some(selected) => selected
+                .iter()
+                .filter(|s| all_schemas.contains(s))
+                .cloned()
+                .collect(),
+            None => all_schemas.clone(),
+        };
+        if self.out.abandoned() {
+            return Ok(Pull::Abandoned);
         }
-    };
 
-    // every user schema — the store lists them all (the modal's schema checklist needs them)
-    let all_schemas = match list_schemas(&mut client) {
-        Ok(s) => s,
-        Err(e) => {
-            fail(out, e);
-            return Outcome::Stopped;
+        // budget guard: refuse cheaply before pulling anything
+        let total = count_meta_rows(&mut client, &monitored)?;
+        if total > self.settings.budget {
+            return Ok(Pull::OverBudget(total));
         }
-    };
-    // which schemas to actually scan: the configured set (intersected with reality) or all of them
-    let monitored: Vec<String> = match &settings.schemas {
-        Some(sel) => sel
+
+        // fingerprint diff: only re-pull schemas whose digest moved (a schema with no objects
+        // has no fingerprint row → the empty one)
+        let fingerprints = schema_fingerprints(&mut client, &monitored)?;
+        let changed: Vec<&String> = monitored
             .iter()
-            .filter(|s| all_schemas.iter().any(|a| a == *s))
-            .cloned()
-            .collect(),
-        None => all_schemas.clone(),
-    };
-
-    // --- budget guard: refuse cheaply before pulling anything ---
-    let total = match count_meta_rows(&mut client, &monitored) {
-        Ok(n) => n,
-        Err(e) => {
-            fail(out, e);
-            return Outcome::Stopped;
-        }
-    };
-    if total > settings.budget {
-        out.send(CollectorMsg::Status(CollectorStatus {
-            stopped: true,
-            last_error: Some(format!(
-                "catalog too large: {total} objects+attributes > budget {}",
-                settings.budget
-            )),
-            ..Default::default()
-        }));
-        out.send(CollectorMsg::Log(LogLine {
-            time: now_hms(),
-            text: format!(
-                "stopped: {total} objects+attributes exceeds budget {} — adjust the budget or the monitored schemas, then Enable scan",
-                settings.budget
-            ),
-        }));
-        return Outcome::Stopped;
-    }
-
-    // --- fingerprint diff: only re-pull schemas whose digest moved ---
-    let fps = match schema_fingerprints(&mut client, &monitored) {
-        Ok(m) => m,
-        Err(e) => {
-            fail(out, e);
-            return Outcome::Stopped;
-        }
-    };
-    let changed: Vec<String> = monitored
-        .iter()
-        .filter(|s| {
-            let now = fps.get(*s).map(String::as_str).unwrap_or("");
-            let prev = fingerprints.get(*s).map(String::as_str).unwrap_or("");
-            now != prev
-        })
-        .cloned()
-        .collect();
-
-    // pull the full object+column set for each changed schema (skip a schema on a transient error)
-    let mut fresh: Vec<(String, Vec<MetaObjRow>)> = Vec::with_capacity(changed.len());
-    for schema in &changed {
-        if out.stop.load(Ordering::Relaxed) {
-            return Outcome::Done; // the app dropped the handle (disconnect): no orphan scan
-        }
-        match scan_schema(&mut client, schema) {
-            Ok(rows) => {
-                let mapped = rows
-                    .into_iter()
-                    .map(|(kind, name, cols)| MetaObjRow {
-                        schema: schema.clone(),
-                        kind,
-                        name,
-                        cols: cols
-                            .into_iter()
-                            .map(|(name, ty, nullable, default)| MetaCol {
-                                name,
-                                ty,
-                                nullable,
-                                default,
-                            })
-                            .collect(),
-                    })
-                    .collect();
-                fresh.push((schema.clone(), mapped));
-            }
-            Err(_) => continue, // one bad schema query: skip it, keep the rest
-        }
-    }
-
-    drop(client); // close the session — no idle connection between scans
-
-    // --- swap the changed schemas into the shared store under the write lock ---
-    let monitored_set: std::collections::HashSet<&String> = monitored.iter().collect();
-    let changed_set: std::collections::HashSet<&String> = changed.iter().collect();
-    let mut wrote = false; // did the store write actually happen (vs a poisoned-lock skip)?
-    let (count, est_bytes) = if let Ok(mut store) = shared.store.write() {
-        let schemas_changed = store.schemas != all_schemas;
-        store.schemas = all_schemas;
-        // drop rows for unmonitored / dropped schemas and for the schemas we are about to replace
-        let before = store.objects.len();
-        store
-            .objects
-            .retain(|o| monitored_set.contains(&o.schema) && !changed_set.contains(&o.schema));
-        let removed = before - store.objects.len();
-        let mut added = 0usize;
-        for (_, rows) in fresh {
-            added += rows.len();
-            store.objects.extend(rows);
-        }
-        // bump the generation (drives the "new data" marker) ONLY on a real change — not every
-        // cooldown — so an unchanged catalog doesn't flag the tree as stale every interval
-        if schemas_changed || removed > 0 || added > 0 {
-            shared.generation.fetch_add(1, Ordering::SeqCst); // under the lock → readers stay consistent
-        }
-        let count = store.objects.len();
-        let est_bytes: usize = store
-            .objects
-            .iter()
-            .map(|o| {
-                o.schema.len()
-                    + o.kind.len()
-                    + o.name.len()
-                    + 48
-                    + o.cols
-                        .iter()
-                        .map(|c| c.name.len() + c.ty.len() + c.default.len() + 48)
-                        .sum::<usize>()
+            .filter(|schema| {
+                let now = fingerprints.get(*schema).map_or("", String::as_str);
+                let before = self.fingerprints.get(*schema).map_or("", String::as_str);
+                now != before
             })
-            .sum();
-        wrote = true;
-        (count, est_bytes)
-    } else {
-        (*last_objects, 0) // lock poisoned (a reader panicked) — report stale figures, don't crash
-    };
-
-    // remember the new fingerprints (rebuilt → also forgets unmonitored schemas) — but ONLY when the
-    // store write happened: on a poisoned-lock skip the changed schemas weren't persisted, so leave
-    // the fingerprints stale and let the next scan re-detect and re-pull them once the lock recovers.
-    if wrote {
-        *fingerprints = monitored
-            .iter()
-            .map(|s| (s.clone(), fps.get(s).cloned().unwrap_or_default()))
             .collect();
-    }
 
-    *last_objects = count;
-    // back to the plain active status (clears a previous asleep / stopped)
-    out.send(CollectorMsg::Status(CollectorStatus::default()));
-    // one heartbeat line per scan (≈ once per cooldown): a changed-schema summary, or a terse
-    // "no changes" so the log visibly confirms the scanner is alive on its interval
-    let text = if changed.is_empty() {
-        format!(
-            "scan: no changes ({count} objects, ~{}) in {} ms",
-            fmt_size(est_bytes),
-            started.elapsed().as_millis()
-        )
-    } else {
-        format!(
-            "scan: rescanned {} schema(s) [{}]; {count} objects, ~{} in {} ms",
-            changed.len(),
-            changed.join(", "),
-            fmt_size(est_bytes),
-            started.elapsed().as_millis()
-        )
-    };
-    out.send(CollectorMsg::Log(LogLine {
-        time: now_hms(),
-        text,
-    }));
-    Outcome::Done
+        let mut fresh = Vec::with_capacity(changed.len());
+        let mut failed = Vec::new();
+        for schema in changed {
+            if self.out.abandoned() {
+                return Ok(Pull::Abandoned);
+            }
+            match scan_schema(&mut client, schema) {
+                Ok(objects) => {
+                    let rows = objects
+                        .into_iter()
+                        .map(|(kind, name, cols)| MetaObjRow {
+                            schema: schema.clone(),
+                            kind,
+                            name,
+                            cols,
+                        })
+                        .collect();
+                    fresh.push((schema.clone(), rows));
+                }
+                // one bad schema query: keep what the store has for it and try again next scan
+                Err(_) => failed.push(schema.clone()),
+            }
+        }
+        Ok(Pull::Fresh(Pulled {
+            all_schemas,
+            monitored,
+            fingerprints,
+            fresh,
+            failed,
+        }))
+    }
 }
 
-/// Report a failed scan (connect/query error) without panicking: park the scanner (the caller
-/// returns [`Outcome::Stopped`]) with the error on the status and the reason as the last
-/// activity-log line. The user resumes via the toolbar Enable scan, which rescans immediately.
-fn fail(out: &Out, e: String) {
-    out.send(CollectorMsg::Status(CollectorStatus {
-        stopped: true,
-        last_error: Some(e.clone()),
-        ..Default::default()
-    }));
-    out.send(CollectorMsg::Log(LogLine {
-        time: now_hms(),
-        text: format!("stopped: scan failed: {e}"),
-    }));
+/// A rough in-memory size of the stored objects, for the activity log.
+fn estimated_bytes(objects: &[MetaObjRow]) -> usize {
+    objects
+        .iter()
+        .map(|o| {
+            o.schema.len()
+                + o.kind.len()
+                + o.name.len()
+                + 48
+                + o.cols
+                    .iter()
+                    .map(|c| c.name.len() + c.ty.len() + c.default.len() + 48)
+                    .sum::<usize>()
+        })
+        .sum()
 }
 
 /// Human-readable byte estimate for the activity log: KB up to ~1 MB, then MB.
